@@ -6,6 +6,7 @@ import com.helpermod.bot.BotGlobalManager;
 import com.helpermod.bot.FarmAreaManager;
 import com.helpermod.bot.FarmBotController;
 import com.helpermod.bot.FightBotController;
+import com.helpermod.bot.combat.BotCombatManager;
 import com.helpermod.bot.combat.RangedCombatHelper;
 import com.helpermod.bot.food.BotFoodManager;
 import com.helpermod.bot.friend.BotFriendManager;
@@ -22,13 +23,17 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
@@ -121,6 +126,15 @@ public class MobHuntController {
     private int lastFoodLevel = -1;
     private int hungryAlertCooldown = 0;
     private int armorCheckCooldown = 0;
+    private int proactiveThreatScanCooldown = 0;
+    private int arrowDefenseCooldown = 0;
+    private int shieldSwapCooldown = 0;
+
+    private UUID fleeingCreeperUUID = null;
+    private Vec3 creeperFleeStartPos = null;
+    private Vec3 creeperFleeDir = null;
+    private int creeperFleeTicks = 0;
+    private int creeperJumpCooldown = 0;
 
     private int nightTicks = 0;
     private BlockPos targetBedPos = null;
@@ -218,6 +232,14 @@ public class MobHuntController {
         currentPatrolWaypoint = null;
         patrolWaypointTicks = 0;
         waitCooldownTicks = 0;
+        clearCreeperFleeState();
+    }
+
+    private void clearCreeperFleeState() {
+        fleeingCreeperUUID = null;
+        creeperFleeStartPos = null;
+        creeperFleeDir = null;
+        creeperFleeTicks = 0;
     }
 
     public void stop(Minecraft client) {
@@ -273,6 +295,11 @@ public class MobHuntController {
         lastFoodLevel = -1;
         hungryAlertCooldown = 0;
         armorCheckCooldown = 0;
+        proactiveThreatScanCooldown = 0;
+        arrowDefenseCooldown = 0;
+        shieldSwapCooldown = 0;
+        creeperJumpCooldown = 0;
+        clearCreeperFleeState();
         nightTicks = 0;
         targetBedPos = null;
         bedAlertSent = false;
@@ -332,20 +359,48 @@ public class MobHuntController {
             return;
         }
 
-        // صيانة التوتم والدروع
+        // صيانة التوتم والدروع والدرع الاحتياطي
         boolean checkArmorNow = armorCheckCooldown <= 0 && !player.isUsingItem() && !rangedHelper.isUsingRanged();
         if (checkArmorNow) {
             armorCheckCooldown = 25;
         }
         boolean totemEmergency = BotEquipmentHelper.maintainCombatSurvivalGear(player, gameMode, checkArmorNow, true);
+        checkHuntShieldDisabledAndSwap(player, gameMode);
 
-        // مراقبة المهاجمين المباشرين للدفاع عن النفس حتى لو لم يكونوا ضمن قائمة الصيد
-        trackSelfDefenseAttackers(player);
+        // المسح الاستباقي للوحوش المقتربة والمقذوفات القادمة والمهاجمين المباشرين
+        Projectile incomingProj = scanProactiveThreats(level, player);
 
-        // معالجة مرحلة النوم إن كانت نشطة
-        if (currentStage == HuntStage.SLEEP) {
-            handleSleepStage(client, player, level, gameMode);
+        // أولوية فورية للهروب التكتيكي من Creeper قبل أي مهمة أخرى
+        if (fleeingCreeperUUID != null && tickHuntCreeperEscape(client, player, level, gameMode)) {
             return;
+        }
+
+        // معالجة مرحلة النوم إن كانت نشطة (الاستيقاظ فوراً عند وجود مهاجم لحماية النفس)
+        if (currentStage == HuntStage.SLEEP) {
+            if (!selfDefenseAttackers.isEmpty()) {
+                if (player.isSleeping()) {
+                    player.stopSleepInBed(true, true);
+                }
+                targetBedPos = null;
+                currentStage = HuntStage.SEARCH_AND_HUNT;
+            } else {
+                handleSleepStage(client, player, level, gameMode);
+                return;
+            }
+        }
+
+        // صد المقذوفات بالدرع استباقياً أثناء التجول أو التجميع (دون تعطيل الأكل أو الصندوق)
+        if (arrowDefenseCooldown > 0 && incomingProj != null
+                && !isEating && !rangedHelper.isUsingRanged()
+                && currentStage != HuntStage.DEPOSIT_LOOT
+                && currentStage != HuntStage.SEARCH_AND_HUNT
+                && BotEquipmentHelper.isShieldReady(player)) {
+            BotEquipmentHelper.smoothLookAt(player, incomingProj.getX(), incomingProj.getY(), incomingProj.getZ(), 72.0f);
+            BotCombatManager.raiseShield(client, player, gameMode);
+        } else if (arrowDefenseCooldown <= 0 && !isEating && currentStage != HuntStage.SEARCH_AND_HUNT
+                && player.isUsingItem() && player.getUsedItemHand() == InteractionHand.OFF_HAND
+                && player.getUseItem().is(Items.SHIELD)) {
+            BotCombatManager.releaseShield(client, player, gameMode);
         }
 
         // مراقبة الليل للاستيقاظ أو التوجه للنوم حسب إعدادات القائمة
@@ -353,8 +408,10 @@ public class MobHuntController {
         boolean isNight = FarmAreaManager.isBedDimensionSupported(level) && (level.isThundering() || level.getSkyDarken() >= 4);
         if (isNight && shouldSleepAtNight(config)) {
             nightTicks++;
-            if (nightTicks >= 400 && currentStage != HuntStage.DEPOSIT_LOOT && currentStage != HuntStage.COLLECT_DROPS) {
+            if (nightTicks >= 400 && currentStage != HuntStage.DEPOSIT_LOOT && currentStage != HuntStage.COLLECT_DROPS
+                    && selfDefenseAttackers.isEmpty()) {
                 currentStage = HuntStage.SLEEP;
+                BotCombatManager.releaseShield(client, player, gameMode);
                 rangedHelper.reset(client, player, gameMode);
                 huntNavigator.reset(client);
                 return;
@@ -371,15 +428,17 @@ public class MobHuntController {
         }
 
         // فحص امتلاء الحقيبة للتوجه للصندوق
-        if (isInventoryFull(player) && currentStage != HuntStage.COLLECT_DROPS) {
+        if (isInventoryFull(player) && currentStage != HuntStage.COLLECT_DROPS && selfDefenseAttackers.isEmpty()) {
             if (tryStartDepositCycle(client, player, level, config)) {
                 return;
             }
         }
 
-        // تناول الطعام عند الحاجة (من قائمة الطعام المسموحة فقط)
+        // تناول الطعام عند الحاجة (يتوقف مؤقتاً عند وجود خطر ملاصق والصحة ليست حرجة حتى يقاتل/يصد أولاً)
         if (!totemEmergency && currentStage != HuntStage.DEPOSIT_LOOT && !rangedHelper.isUsingRanged()) {
-            if (handleHuntingEating(client, player, gameMode)) {
+            if (hasImminentCloseDanger(player, level) && player.getHealth() > 7.5f && player.getFoodData().getFoodLevel() > 6) {
+                stopHuntingEating(client, player, gameMode);
+            } else if (handleHuntingEating(client, player, gameMode)) {
                 return;
             }
         }
@@ -403,6 +462,10 @@ public class MobHuntController {
         if (targetLockTicks > 0) targetLockTicks--;
         if (armorCheckCooldown > 0) armorCheckCooldown--;
         if (hungryAlertCooldown > 0) hungryAlertCooldown--;
+        if (proactiveThreatScanCooldown > 0) proactiveThreatScanCooldown--;
+        if (arrowDefenseCooldown > 0) arrowDefenseCooldown--;
+        if (shieldSwapCooldown > 0) shieldSwapCooldown--;
+        if (creeperJumpCooldown > 0) creeperJumpCooldown--;
         ignoredDropResetTicks++;
         if (ignoredDropResetTicks >= 600) {
             ignoredDropResetTicks = 0;
@@ -425,13 +488,136 @@ public class MobHuntController {
         }
     }
 
-    private void trackSelfDefenseAttackers(LocalPlayer player) {
+    private Projectile scanProactiveThreats(ClientLevel level, LocalPlayer player) {
         if (player.hurtTime > 0 && player.getLastHurtByMob() != null) {
             LivingEntity attacker = player.getLastHurtByMob();
             if (attacker != player && attacker.isAlive() && !attacker.isRemoved() && !isFriendlyProtected(attacker)) {
                 selfDefenseAttackers.put(attacker.getUUID(), 300);
             }
         }
+
+        Projectile incomingProj = BotCombatManager.findIncomingProjectile(level, player, null);
+        if (incomingProj != null) {
+            arrowDefenseCooldown = 14;
+            if (incomingProj.getOwner() instanceof LivingEntity shooter && shooter != player
+                    && shooter.isAlive() && !shooter.isRemoved() && !isFriendlyProtected(shooter)) {
+                selfDefenseAttackers.put(shooter.getUUID(), 300);
+            }
+        }
+
+        if (proactiveThreatScanCooldown <= 0 || player.getHealth() <= 12.0f) {
+            proactiveThreatScanCooldown = 8;
+            AABB scanBox = player.getBoundingBox().inflate(12.0, 5.0, 12.0);
+            for (LivingEntity candidate : level.getEntitiesOfClass(LivingEntity.class, scanBox)) {
+                if (candidate == player || !candidate.isAlive() || candidate.isRemoved() || candidate.isDeadOrDying()) {
+                    continue;
+                }
+                if (isFriendlyProtected(candidate) || !player.hasLineOfSight(candidate)) {
+                    continue;
+                }
+                if (candidate instanceof NeutralMob) {
+                    if (BotCombatManager.isNeutralMobActivelyHostile(candidate, player, null) && player.distanceTo(candidate) <= 10.0) {
+                        selfDefenseAttackers.put(candidate.getUUID(), 240);
+                    }
+                    continue;
+                }
+                double dist = player.distanceTo(candidate);
+                if (candidate instanceof Creeper && dist <= 8.5) {
+                    selfDefenseAttackers.put(candidate.getUUID(), 240);
+                } else if (candidate instanceof Monster || candidate instanceof Enemy) {
+                    boolean aggressive = (candidate instanceof Mob mob && (mob.isAggressive() || mob.getTarget() == player));
+                    if ((aggressive && dist <= 12.0) || dist <= 6.5) {
+                        selfDefenseAttackers.put(candidate.getUUID(), 240);
+                    }
+                }
+            }
+        }
+        return incomingProj;
+    }
+
+    private void checkHuntShieldDisabledAndSwap(LocalPlayer player, MultiPlayerGameMode gameMode) {
+        if (shieldSwapCooldown > 0) return;
+        ItemStack offhand = player.getOffhandItem();
+        boolean shieldDisabled = offhand.is(Items.SHIELD) && player.getCooldowns().isOnCooldown(offhand);
+        boolean lowDurability = BotEquipmentHelper.isOffhandShieldLowDurability(player);
+        if (!shieldDisabled && !lowDurability) return;
+
+        shieldSwapCooldown = 20;
+        BotEquipmentHelper.swapBackupShieldToOffhand(player, gameMode, true, true);
+    }
+
+    private boolean hasImminentCloseDanger(LocalPlayer player, ClientLevel level) {
+        for (UUID uuid : selfDefenseAttackers.keySet()) {
+            LivingEntity attacker = findEntityByUuid(level, player, uuid, 8.0);
+            if (attacker != null && attacker.isAlive() && !attacker.isRemoved() && !attacker.isDeadOrDying()
+                    && player.distanceTo(attacker) <= 4.2 && player.hasLineOfSight(attacker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void startCreeperEscape(ClientLevel level, LocalPlayer player, Creeper creeper) {
+        if (level == null || player == null || creeper == null) return;
+        fleeingCreeperUUID = creeper.getUUID();
+        creeperFleeStartPos = player.position();
+        creeperFleeDir = BotFollowController.calculateCreeperEscapeDirection(level, player, creeper.position());
+        creeperFleeTicks = 1;
+        rangedHelper.reset(Minecraft.getInstance(), player, Minecraft.getInstance().gameMode);
+        huntNavigator.clearPathOnly();
+    }
+
+    private boolean tickHuntCreeperEscape(Minecraft client, LocalPlayer player, ClientLevel level, MultiPlayerGameMode gameMode) {
+        if (fleeingCreeperUUID == null) return false;
+        LivingEntity e = findEntityByUuid(level, player, fleeingCreeperUUID, 20.0);
+        if (!(e instanceof Creeper creeper) || !creeper.isAlive() || creeper.isRemoved() || creeper.isDeadOrDying() || creeper.getHealth() <= 0) {
+            clearCreeperFleeState();
+            BotEquipmentHelper.releaseMovementKeys(client);
+            return false;
+        }
+
+        double distToCreeper = player.distanceTo(creeper);
+        double fledDist = creeperFleeStartPos != null ? player.position().distanceTo(creeperFleeStartPos) : 0.0;
+        double targetSafeDist = activeMode == HuntConfigManager.HuntMode.SPOT ? 8.0 : 11.5;
+
+        if ((fledDist >= 10.0 && creeper.getSwellDir() <= 0) || distToCreeper >= targetSafeDist || creeperFleeTicks > 40) {
+            clearCreeperFleeState();
+            BotEquipmentHelper.releaseMovementKeys(client);
+            BotNavigator.maintainWaterBuoyancy(client, player, level, creeper);
+            return false;
+        }
+
+        BotCombatManager.releaseShield(client, player, gameMode);
+        creeperFleeTicks++;
+        if (creeperFleeDir == null
+                || creeperFleeTicks % 5 == 0
+                || player.horizontalCollision
+                || BotNavigator.isHazardOrDropAhead(level, player, creeperFleeDir.x, creeperFleeDir.z)) {
+            creeperFleeDir = BotFollowController.calculateCreeperEscapeDirection(level, player, creeper.position());
+        }
+
+        float runYaw = (float) (Math.atan2(creeperFleeDir.z, creeperFleeDir.x) * 180.0 / Math.PI) - 90.0f;
+        player.setYRot(runYaw);
+        player.yHeadRot = runYaw;
+        player.yBodyRot = runYaw;
+        player.setXRot(0.0f);
+
+        boolean pathSafeAhead = !BotNavigator.isHazardOrDropAhead(level, player, creeperFleeDir.x, creeperFleeDir.z);
+        client.options.keyUp.setDown(pathSafeAhead);
+        client.options.keyDown.setDown(false);
+        client.options.keyLeft.setDown(false);
+        client.options.keyRight.setDown(false);
+        client.options.keySprint.setDown(pathSafeAhead);
+        player.setSprinting(pathSafeAhead);
+
+        if (pathSafeAhead && player.onGround() && creeperJumpCooldown <= 0
+                && BotNavigator.isSafeToJumpAhead(level, player, creeperFleeDir.x, creeperFleeDir.z)) {
+            client.options.keyJump.setDown(true);
+            creeperJumpCooldown = 8;
+        } else {
+            BotNavigator.releaseJumpOrMaintainWaterBuoyancy(client, player, level, null);
+        }
+        return true;
     }
 
     private boolean isFriendlyProtected(LivingEntity entity) {
@@ -573,6 +759,14 @@ public class MobHuntController {
             maxSearchRadius = 10.0;
         }
 
+        // 0. أولوية قصوى للدفاع عن النفس: أي مهاجم نشط يتقدم على الحيوانات وعلى الحلقات المتدرجة
+        LivingEntity urgentDefense = selectUrgentSelfDefenseTarget(player, level);
+        if (urgentDefense != null) {
+            lockedTargetUUID = urgentDefense.getUUID();
+            targetLockTicks = 25;
+            return urgentDefense;
+        }
+
         // 1. فحص الهدف المثبت حالياً أولاً لمنع التشتت
         if (lockedTargetUUID != null && targetLockTicks > 0) {
             LivingEntity current = findEntityByUuid(level, player, lockedTargetUUID, maxSearchRadius + 8.0);
@@ -621,6 +815,33 @@ public class MobHuntController {
         }
 
         return null;
+    }
+
+    private LivingEntity selectUrgentSelfDefenseTarget(LocalPlayer player, ClientLevel level) {
+        if (selfDefenseAttackers.isEmpty()) return null;
+        LivingEntity best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (UUID uuid : selfDefenseAttackers.keySet()) {
+            LivingEntity attacker = findEntityByUuid(level, player, uuid, 22.0);
+            if (attacker == null || attacker == player || !attacker.isAlive() || attacker.isRemoved() || attacker.isDeadOrDying()) {
+                continue;
+            }
+            if (isFriendlyProtected(attacker)) continue;
+            if (unreachableTargets.containsKey(uuid)
+                    && !(BotEquipmentHelper.getEyeToHitboxDistance(player, attacker) <= 2.95 && player.hasLineOfSight(attacker))
+                    && !(BotEquipmentHelper.hasUsableRangedWeapon(player) && player.hasLineOfSight(attacker))) {
+                continue;
+            }
+            double distXZ = Math.sqrt(Math.pow(attacker.getX() - player.getX(), 2) + Math.pow(attacker.getZ() - player.getZ(), 2));
+            double dy = Math.abs(attacker.getY() - player.getY());
+            boolean hasLos = player.hasLineOfSight(attacker);
+            double score = distXZ + dy * 2.5 + (hasLos ? 0.0 : 14.0) - (attacker instanceof Creeper ? 15.0 : 0.0);
+            if (score < bestScore) {
+                bestScore = score;
+                best = attacker;
+            }
+        }
+        return best;
     }
 
     private Map<String, Map<EntityType<?>, Integer>> countAdultsPerZone(ClientLevel level, List<HuntZone> activeZones) {
@@ -727,13 +948,16 @@ public class MobHuntController {
 
         // 1. استخدام السلاح بعيد المدى فقط للوحوش المعادية البعيدة أو في وضع SPOT أو عند تعذر الوصول البري،
         // أما الحيوانات المسالمة فيُفضل مطاردتها بالسيف مباشرة لاكتساب Looting والبقاء فوق الغنائم
+        boolean isSelfDefense = selfDefenseAttackers.containsKey(target.getUUID());
         boolean unreachableMelee = unreachableTargets.containsKey(target.getUUID());
+        boolean incomingProj = arrowDefenseCooldown > 0;
         boolean preferRanged = activeMode == HuntConfigManager.HuntMode.SPOT
             || unreachableMelee
-            || (target instanceof Monster && distToTarget >= 5.5);
+            || (target instanceof Creeper && distToTarget >= 5.0)
+            || ((target instanceof Monster || isSelfDefense) && distToTarget >= 5.5);
         if (!inMeleeReach && preferRanged) {
             RangedCombatHelper.RangedStatus rangedStatus = rangedHelper.tickRangedAttack(
-                client, player, level, gameMode, target, null, false, unreachableMelee
+                client, player, level, gameMode, target, null, incomingProj, unreachableMelee
             );
             if (rangedStatus == RangedCombatHelper.RangedStatus.CHARGING
                     || rangedStatus == RangedCombatHelper.RangedStatus.FIRED) {
@@ -743,6 +967,10 @@ public class MobHuntController {
                     lastAttackedTargetPos = target.blockPosition();
                 }
                 checkHuntTargetDefeated(client, player, level, gameMode, target);
+                return;
+            }
+            if (rangedStatus == RangedCombatHelper.RangedStatus.YIELD_FOR_SHIELD) {
+                BotCombatManager.raiseShield(client, player, gameMode);
                 return;
             }
         } else {
@@ -760,31 +988,42 @@ public class MobHuntController {
 
             float charge = player.getAttackStrengthScale(0.0f);
             float reqCharge = useSword ? 0.85f : 0.90f;
+
+            // هروب فوري من Creeper منتفخ قريب جداً قبل الانفجار
+            if (target instanceof Creeper swellingCreeper && swellingCreeper.getSwellDir() > 0 && distToTarget <= 3.8 && charge < reqCharge) {
+                startCreeperEscape(level, player, swellingCreeper);
+                return;
+            }
+
             if (charge >= reqCharge) {
-                if (player.isUsingItem() && player.getUseItem().is(Items.SHIELD)) {
-                    gameMode.releaseUsingItem(player);
-                    player.stopUsingItem();
-                }
-                client.options.keyUse.setDown(false);
+                BotCombatManager.releaseShield(client, player, gameMode);
                 gameMode.attack(player, target);
                 player.swing(InteractionHand.MAIN_HAND);
                 lastKillCenter = target.blockPosition();
                 lastAttackedTargetUUID = target.getUUID();
                 lastAttackedTargetPos = target.blockPosition();
 
-                // هروب سريع للخلف إن كان الهدف Creeper متفجر قريب جداً
-                if (target instanceof Creeper creeper && creeper.getSwellDir() > 0 && distToTarget < 4.5) {
-                    Vec3 away = player.position().subtract(target.position()).normalize();
-                    client.options.keyDown.setDown(false);
-                    float yaw = (float) (Math.atan2(away.z, away.x) * 180.0 / Math.PI) - 90.0f;
-                    player.setYRot(yaw);
-                    client.options.keyUp.setDown(true);
-                    client.options.keySprint.setDown(true);
+                if (target instanceof Creeper creeper
+                        && creeper.isAlive() && !creeper.isRemoved() && !creeper.isDeadOrDying() && creeper.getHealth() > 0
+                        && (activeMode != HuntConfigManager.HuntMode.SPOT || creeper.getSwellDir() > 0)) {
+                    startCreeperEscape(level, player, creeper);
                 }
 
                 checkHuntTargetDefeated(client, player, level, gameMode, target);
+            } else if ((target instanceof Monster || isSelfDefense) && !(target instanceof Creeper)
+                    && BotEquipmentHelper.isShieldReady(player)
+                    && (player.getHealth() < 10.0f || distToTarget <= 2.4 || arrowDefenseCooldown > 0)) {
+                BotCombatManager.raiseShield(client, player, gameMode);
+            } else {
+                BotCombatManager.releaseShield(client, player, gameMode);
             }
             return;
+        }
+
+        if (arrowDefenseCooldown > 0 && BotEquipmentHelper.isShieldReady(player)) {
+            BotCombatManager.raiseShield(client, player, gameMode);
+        } else {
+            BotCombatManager.releaseShield(client, player, gameMode);
         }
 
         // 3. في وضع SPOT الثابت لا نطارد أهدافاً بعيدة مشياً
@@ -802,7 +1041,7 @@ public class MobHuntController {
         );
         if (navRes == BotNavigator.NavResult.BLOCKED_UNREACHABLE) {
             RangedCombatHelper.RangedStatus fallbackRanged = rangedHelper.tickRangedAttack(
-                client, player, level, gameMode, target, null, false, true
+                client, player, level, gameMode, target, null, incomingProj, true
             );
             if (fallbackRanged == RangedCombatHelper.RangedStatus.CHARGING
                     || fallbackRanged == RangedCombatHelper.RangedStatus.FIRED) {
@@ -811,6 +1050,10 @@ public class MobHuntController {
                     lastAttackedTargetUUID = target.getUUID();
                     lastAttackedTargetPos = target.blockPosition();
                 }
+                return;
+            }
+            if (fallbackRanged == RangedCombatHelper.RangedStatus.YIELD_FOR_SHIELD) {
+                BotCombatManager.raiseShield(client, player, gameMode);
                 return;
             }
             unreachableTargets.put(target.getUUID(), 45);

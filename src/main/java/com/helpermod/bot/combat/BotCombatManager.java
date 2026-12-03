@@ -1023,7 +1023,8 @@ public class BotCombatManager {
                 && isHostileMob(e, player, companion) && !isBlockedByFollowBan(e));
     }
 
-    private Projectile findIncomingProjectile(ClientLevel level, LocalPlayer player, Player companion) {
+    public static Projectile findIncomingProjectile(ClientLevel level, LocalPlayer player, Player companion) {
+        if (level == null || player == null) return null;
         AABB box = player.getBoundingBox().inflate(16.0);
         List<Projectile> list = level.getEntitiesOfClass(Projectile.class, box, p -> p.isAlive() && !p.isRemoved() && !p.onGround());
         for (Projectile proj : list) {
@@ -1126,7 +1127,7 @@ public class BotCombatManager {
         BotEquipmentHelper.swapBackupShieldToOffhand(player, gameMode, true, true);
     }
 
-    private void raiseShield(Minecraft client, LocalPlayer player, MultiPlayerGameMode gameMode) {
+    public static void raiseShield(Minecraft client, LocalPlayer player, MultiPlayerGameMode gameMode) {
         if (!BotEquipmentHelper.isShieldReady(player)) {
             releaseShield(client, player, gameMode);
             return;
@@ -1137,7 +1138,7 @@ public class BotCombatManager {
         }
     }
 
-    private void releaseShield(Minecraft client, LocalPlayer player, MultiPlayerGameMode gameMode) {
+    public static void releaseShield(Minecraft client, LocalPlayer player, MultiPlayerGameMode gameMode) {
         if (client != null && client.options != null) {
             client.options.keyUse.setDown(false);
         }
