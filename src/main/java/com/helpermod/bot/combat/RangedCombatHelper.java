@@ -9,6 +9,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.player.Player;
@@ -52,17 +53,33 @@ public class RangedCombatHelper {
     }
 
     /**
-     * تنفيذ دورة القتال بعيد المدى ضد هدف محدد في تكة العميل.
+     * تنفيذ دورة القتال بعيد المدى ضد هدف محدد في تكة العميل بالمدى الافتراضي.
      */
     public RangedStatus tickRangedAttack(
             Minecraft client,
             LocalPlayer player,
             ClientLevel level,
             MultiPlayerGameMode gameMode,
-            LivingEntity target,
+            Entity target,
             Player companion,
             boolean incomingProjectileThreat,
             boolean unreachableViaMelee) {
+        return tickRangedAttack(client, player, level, gameMode, target, companion, incomingProjectileThreat, unreachableViaMelee, MAX_RANGED_DISTANCE);
+    }
+
+    /**
+     * تنفيذ دورة القتال بعيد المدى ضد أي كيان (بما في ذلك End Crystal وEnder Dragon) بمدى أقصى مخصص.
+     */
+    public RangedStatus tickRangedAttack(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            MultiPlayerGameMode gameMode,
+            Entity target,
+            Player companion,
+            boolean incomingProjectileThreat,
+            boolean unreachableViaMelee,
+            double maxRange) {
         if (client == null || player == null || level == null || gameMode == null || target == null) {
             reset(client, player, gameMode);
             return RangedStatus.NOT_APPLICABLE;
@@ -98,7 +115,7 @@ public class RangedCombatHelper {
             ? UNREACHABLE_MIN_DISTANCE
             : (isUsingRanged ? HYSTERESIS_MELEE_BREAK_DISTANCE : MIN_ENGAGE_DISTANCE);
 
-        if (dist < minDist || dist > MAX_RANGED_DISTANCE || !player.hasLineOfSight(target)) {
+        if (dist < minDist || dist > maxRange || !player.hasLineOfSight(target)) {
             reset(client, player, gameMode);
             return RangedStatus.NOT_APPLICABLE;
         }
@@ -270,7 +287,7 @@ public class RangedCombatHelper {
         isUsingRanged = false;
     }
 
-    private Vec3 computeBallisticAimPoint(LocalPlayer player, LivingEntity target, boolean crossbow) {
+    private Vec3 computeBallisticAimPoint(LocalPlayer player, Entity target, boolean crossbow) {
         double projectileSpeed = crossbow ? 3.15 : 3.0;
         double baseTargetY = target.getY() + target.getBbHeight() * 0.65;
         Vec3 rawTarget = new Vec3(target.getX(), baseTargetY, target.getZ());
@@ -283,9 +300,9 @@ public class RangedCombatHelper {
         double leadZ = target.getZ() + vel.z * flightTicks * 0.85;
         double leadY = baseTargetY + Math.max(-0.15, Math.min(0.35, vel.y)) * flightTicks * 0.45;
 
-        // تعويض جاذبية السهم في ماينكرافت (g ≈ 0.05 لكل تكة)
+        // تعويض جاذبية السهم في ماينكرافت (g ≈ 0.05 لكل تكة) مع دعم الأبراج العالية
         double gravityDrop = 0.5 * 0.05 * flightTicks * flightTicks;
-        double lift = Math.min(6.0, gravityDrop);
+        double lift = Math.min(18.0, gravityDrop);
 
         return new Vec3(leadX, leadY + lift, leadZ);
     }
@@ -317,7 +334,7 @@ public class RangedCombatHelper {
     private boolean hasFriendlyInLineOfFire(
             ClientLevel level,
             LocalPlayer player,
-            LivingEntity target,
+            Entity target,
             Player companion,
             Vec3 aimPoint,
             double maxCheckDist) {

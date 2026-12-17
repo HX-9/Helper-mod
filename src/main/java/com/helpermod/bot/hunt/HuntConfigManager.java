@@ -88,10 +88,17 @@ public class HuntConfigManager {
 
     private boolean skipBabies = true;
     private boolean protectNamedAndTamed = true;
+    private boolean autoBreed = true;
+    private boolean autoShear = true;
+    private boolean smartCrits = true;
+    private boolean autoRetreat = true;
     private int minKeepInZones = 2;
     private int patrolRadius = 64;
     private WeaponPreference weaponPreference = WeaponPreference.AUTO_SMART;
     private NightBehavior nightBehavior = NightBehavior.AUTO;
+
+    private String goalItemId = null;
+    private int goalTargetCount = 0;
 
     private String currentWorldKey = null;
     private String currentDimensionId = null;
@@ -239,6 +246,74 @@ public class HuntConfigManager {
     public synchronized void setNightBehavior(NightBehavior nightBehavior) {
         this.nightBehavior = nightBehavior != null ? nightBehavior : NightBehavior.AUTO;
         save();
+    }
+
+    public synchronized boolean isAutoBreed() {
+        return autoBreed;
+    }
+
+    public synchronized void setAutoBreed(boolean autoBreed) {
+        this.autoBreed = autoBreed;
+        save();
+    }
+
+    public synchronized boolean isAutoShear() {
+        return autoShear;
+    }
+
+    public synchronized void setAutoShear(boolean autoShear) {
+        this.autoShear = autoShear;
+        save();
+    }
+
+    public synchronized boolean isSmartCrits() {
+        return smartCrits;
+    }
+
+    public synchronized void setSmartCrits(boolean smartCrits) {
+        this.smartCrits = smartCrits;
+        save();
+    }
+
+    public synchronized boolean isAutoRetreat() {
+        return autoRetreat;
+    }
+
+    public synchronized void setAutoRetreat(boolean autoRetreat) {
+        this.autoRetreat = autoRetreat;
+        save();
+    }
+
+    // ==================== هدف التجميع بالكمية (Loot Goal / Quota) ====================
+
+    public synchronized boolean hasLootGoal() {
+        return goalItemId != null && !goalItemId.isBlank() && goalTargetCount > 0;
+    }
+
+    public synchronized String getGoalItemId() {
+        return goalItemId;
+    }
+
+    public synchronized int getGoalTargetCount() {
+        return goalTargetCount;
+    }
+
+    public synchronized void setLootGoal(String canonicalItemId, int targetCount) {
+        if (canonicalItemId == null || canonicalItemId.isBlank() || targetCount <= 0) {
+            clearLootGoal();
+            return;
+        }
+        this.goalItemId = canonicalItemId.trim().toLowerCase(Locale.ROOT);
+        this.goalTargetCount = Math.min(100000, targetCount);
+        save();
+    }
+
+    public synchronized void clearLootGoal() {
+        if (this.goalItemId != null || this.goalTargetCount != 0) {
+            this.goalItemId = null;
+            this.goalTargetCount = 0;
+            save();
+        }
     }
 
     // ==================== المناطق والصناديق ====================
@@ -518,10 +593,18 @@ public class HuntConfigManager {
             JsonObject root = new JsonObject();
             root.addProperty("skipBabies", skipBabies);
             root.addProperty("protectNamedAndTamed", protectNamedAndTamed);
+            root.addProperty("autoBreed", autoBreed);
+            root.addProperty("autoShear", autoShear);
+            root.addProperty("smartCrits", smartCrits);
+            root.addProperty("autoRetreat", autoRetreat);
             root.addProperty("minKeepInZones", minKeepInZones);
             root.addProperty("patrolRadius", patrolRadius);
             root.addProperty("weaponPreference", weaponPreference.name());
             root.addProperty("nightBehavior", nightBehavior.name());
+            if (hasLootGoal()) {
+                root.addProperty("goalItemId", goalItemId);
+                root.addProperty("goalTargetCount", goalTargetCount);
+            }
 
             JsonArray targetsArr = new JsonArray();
             for (String mobId : targetMobIds) {
@@ -578,8 +661,20 @@ public class HuntConfigManager {
 
             if (root.has("skipBabies")) this.skipBabies = root.get("skipBabies").getAsBoolean();
             if (root.has("protectNamedAndTamed")) this.protectNamedAndTamed = root.get("protectNamedAndTamed").getAsBoolean();
+            if (root.has("autoBreed")) this.autoBreed = root.get("autoBreed").getAsBoolean();
+            if (root.has("autoShear")) this.autoShear = root.get("autoShear").getAsBoolean();
+            if (root.has("smartCrits")) this.smartCrits = root.get("smartCrits").getAsBoolean();
+            if (root.has("autoRetreat")) this.autoRetreat = root.get("autoRetreat").getAsBoolean();
             if (root.has("minKeepInZones")) this.minKeepInZones = Math.max(0, root.get("minKeepInZones").getAsInt());
-            if (root.has("patrolRadius")) this.patrolRadius = Math.max(8, Math.min(64, root.get("patrolRadius").getAsInt()));
+            if (root.has("patrolRadius")) this.patrolRadius = Math.max(8, Math.min(128, root.get("patrolRadius").getAsInt()));
+            if (root.has("goalItemId") && root.has("goalTargetCount")) {
+                String gId = MobTypeRegistry.normalizeLootItemId(root.get("goalItemId").getAsString());
+                int gCount = root.get("goalTargetCount").getAsInt();
+                if (gId != null && gCount > 0) {
+                    this.goalItemId = gId;
+                    this.goalTargetCount = gCount;
+                }
+            }
             if (root.has("weaponPreference")) {
                 try {
                     this.weaponPreference = WeaponPreference.valueOf(root.get("weaponPreference").getAsString().trim().toUpperCase(Locale.ROOT));

@@ -10,6 +10,7 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -20,6 +21,16 @@ import java.util.Locale;
 import java.util.Set;
 
 public final class HuntCommand {
+
+    private static final SuggestionProvider<FabricClientCommandSource> LOOT_GOAL_SUGGESTIONS = (ctx, builder) -> {
+        String rem = builder.getRemaining().toLowerCase(Locale.ROOT);
+        for (String token : MobTypeRegistry.getLootGoalSuggestions()) {
+            if (token.toLowerCase(Locale.ROOT).startsWith(rem)) {
+                builder.suggest(token);
+            }
+        }
+        return builder.buildFuture();
+    };
 
     private HuntCommand() {}
 
@@ -38,10 +49,26 @@ public final class HuntCommand {
                 .executes(HuntCommand::executeStop))
             .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("status")
                 .executes(HuntCommand::executeStatus))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("stats")
+                .executes(HuntCommand::executeStats))
+            .then(buildGoalCommands())
             .then(buildTargetCommands())
             .then(buildRuleCommands())
             .then(buildLootCommands())
             .then(buildAreaCommands());
+    }
+
+    private static LiteralArgumentBuilder<FabricClientCommandSource> buildGoalCommands() {
+        return LiteralArgumentBuilder.<FabricClientCommandSource>literal("goal")
+            .executes(HuntCommand::executeGoalStatus)
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("status")
+                .executes(HuntCommand::executeGoalStatus))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("clear")
+                .executes(HuntCommand::executeGoalClear))
+            .then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument("item", StringArgumentType.word())
+                .suggests(LOOT_GOAL_SUGGESTIONS)
+                .then(RequiredArgumentBuilder.<FabricClientCommandSource, Integer>argument("count", IntegerArgumentType.integer(1, 100000))
+                    .executes(HuntCommand::executeGoalSet)));
     }
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> buildTargetCommands() {
@@ -97,7 +124,27 @@ public final class HuntCommand {
                 .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("sword")
                     .executes(ctx -> executeSetWeaponPref(ctx, HuntConfigManager.WeaponPreference.SWORD)))
                 .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("axe")
-                    .executes(ctx -> executeSetWeaponPref(ctx, HuntConfigManager.WeaponPreference.AXE))));
+                    .executes(ctx -> executeSetWeaponPref(ctx, HuntConfigManager.WeaponPreference.AXE))))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("auto_breed")
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+                    .executes(ctx -> executeSetAutoBreed(ctx, true)))
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+                    .executes(ctx -> executeSetAutoBreed(ctx, false))))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("auto_shear")
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+                    .executes(ctx -> executeSetAutoShear(ctx, true)))
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+                    .executes(ctx -> executeSetAutoShear(ctx, false))))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("smart_crits")
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+                    .executes(ctx -> executeSetSmartCrits(ctx, true)))
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+                    .executes(ctx -> executeSetSmartCrits(ctx, false))))
+            .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("auto_retreat")
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+                    .executes(ctx -> executeSetAutoRetreat(ctx, true)))
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+                    .executes(ctx -> executeSetAutoRetreat(ctx, false))));
     }
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> buildLootCommands() {
@@ -201,9 +248,10 @@ public final class HuntCommand {
         FabricClientCommandSource source = context.getSource();
         BotCommandHelpers.send(source, "§6=== [أوامر وضع تجميع وصيد الموبات - /bot hunt] ===");
         BotCommandHelpers.send(source, "§e/bot hunt start [zone|patrol|spot] §7- بدء الصيد داخل الحظائر أو بدورية أو بنقطة ثابتة");
-        BotCommandHelpers.send(source, "§e/bot hunt stop | status §7- إيقاف الصيد أو عرض الحالة");
+        BotCommandHelpers.send(source, "§e/bot hunt stop | status | stats §7- إيقاف الصيد أو عرض الحالة والإحصائيات");
+        BotCommandHelpers.send(source, "§e/bot hunt goal <item> <count> | status | clear §7- تحديد هدف كمية لغنيمة معينة (مثل: leather 64)");
         BotCommandHelpers.send(source, "§e/bot hunt target <add|remove|list|clear> <mob> §7- إدارة الحيوانات والموبات المستهدفة (يدعم animals / hostile)");
-        BotCommandHelpers.send(source, "§e/bot hunt rule <skip_babies|protect_named|min_keep|radius|sleep|weapon> §7- ضبط قواعد الصيد والبحث");
+        BotCommandHelpers.send(source, "§e/bot hunt rule <skip_babies|protect_named|min_keep|radius|sleep|weapon|auto_breed|auto_shear|smart_crits|auto_retreat> §7- ضبط قواعد الصيد");
         BotCommandHelpers.send(source, "§e/bot hunt loot chest <open|here|add|list|remove|clear> §7- صناديق الغنائم العامة لهذا البُعد");
         BotCommandHelpers.send(source, "§e/bot hunt area <pos1|pos2|create|add|edit|enable|disable|select|list|remove> §7- إدارة مناطق/حظائر الصيد");
         return 1;
@@ -237,8 +285,84 @@ public final class HuntCommand {
         }
         BotCommandHelpers.send(source, "§7الأهداف المسجلة: §e" + config.getTargetMobIds().size()
             + " §7| المناطق المفعلة: §a" + config.getActiveZones().size() + "§7/" + config.getAllZones().size());
+        if (config.hasLootGoal()) {
+            int progress = running && Minecraft.getInstance().player != null
+                ? ctrl.getGoalProgressCount(Minecraft.getInstance().player)
+                : 0;
+            BotCommandHelpers.send(source, "§7هدف التجميع النشط: §e" + progress + "/" + config.getGoalTargetCount()
+                + " §7من §b" + config.getGoalItemId().replace("minecraft:", ""));
+        }
         BotCommandHelpers.send(source, "§7صناديق الغنائم العامة: §e" + BotCommandHelpers.formatCompactChests(config.getGlobalLootChests()));
         executeRuleStatus(context);
+        return 1;
+    }
+
+    private static int executeStats(CommandContext<FabricClientCommandSource> context) {
+        FabricClientCommandSource source = context.getSource();
+        MobHuntController ctrl = MobHuntController.getInstance();
+        HuntConfigManager config = getScopedConfig();
+        long secs = ctrl.getSessionDurationSeconds();
+        double killsPerMin = secs > 0 ? (ctrl.getKillCount() * 60.0 / secs) : 0.0;
+
+        BotCommandHelpers.send(source, "§6=== [إحصائيات جلسة الصيد - Hunt Stats] ===");
+        BotCommandHelpers.send(source, "§7الحالة: " + (ctrl.isHunting() ? "§aنشط (" + ctrl.getCurrentStage().getArabicName() + ")" : "§7متوقف"));
+        BotCommandHelpers.send(source, "§7الوقت المنقضي: §e" + (secs / 60) + "د " + (secs % 60) + "ث"
+            + " §7| القتلى: §e" + ctrl.getKillCount()
+            + " §7| المعدل: §b" + String.format(Locale.ROOT, "%.1f", killsPerMin) + "§7/دقيقة");
+        BotCommandHelpers.send(source, "§7الغنائم المودعة: §a" + ctrl.getSessionDepositedItems()
+            + " §7| التكاثر: §d" + ctrl.getBreedCount()
+            + " §7| الجزّ: §f" + ctrl.getShearCount());
+        if (config.hasLootGoal() && Minecraft.getInstance().player != null) {
+            BotCommandHelpers.send(source, "§7تقدم الهدف (§b" + config.getGoalItemId().replace("minecraft:", "") + "§7): §e"
+                + ctrl.getGoalProgressCount(Minecraft.getInstance().player) + "/" + config.getGoalTargetCount());
+        }
+        return 1;
+    }
+
+    private static int executeGoalSet(CommandContext<FabricClientCommandSource> context) {
+        String rawItem = StringArgumentType.getString(context, "item");
+        int count = IntegerArgumentType.getInteger(context, "count");
+        String canonicalItem = MobTypeRegistry.normalizeLootItemId(rawItem);
+        if (canonicalItem == null) {
+            BotCommandHelpers.send(context.getSource(), "§c[Bot - Hunt] عنصر غير معروف: §e" + rawItem + "§c! استخدم Tab (مثل: leather, ender_pearl, gunpowder).");
+            return 0;
+        }
+        HuntConfigManager config = getScopedConfig();
+        config.setLootGoal(canonicalItem, count);
+
+        List<String> autoMobs = MobTypeRegistry.resolveMobsForLootItem(canonicalItem);
+        int addedMobs = 0;
+        for (String mobId : autoMobs) {
+            if (config.addTargetMob(mobId)) {
+                addedMobs++;
+            }
+        }
+
+        String shortItem = canonicalItem.replace("minecraft:", "");
+        String mobsNote = autoMobs.isEmpty()
+            ? " §7(لم يُربط موب تلقائياً؛ تأكد من إضافة الموب المناسب في /bot hunt target)"
+            : " §7(تم ربط §b" + autoMobs.size() + " §7موب مناسب؛ أُضيف §e" + addedMobs + " §7جديد)";
+        BotCommandHelpers.send(context.getSource(), "§a[Bot - Hunt] تم تحديد هدف التجميع: §e" + count + "× §b" + shortItem + mobsNote);
+        return 1;
+    }
+
+    private static int executeGoalStatus(CommandContext<FabricClientCommandSource> context) {
+        HuntConfigManager config = getScopedConfig();
+        if (!config.hasLootGoal()) {
+            BotCommandHelpers.send(context.getSource(), "§7[Bot - Hunt] لا يوجد هدف كمية محدد حالياً. حدده عبر: §b/bot hunt goal <item> <count>");
+            return 1;
+        }
+        int progress = Minecraft.getInstance().player != null
+            ? MobHuntController.getInstance().getGoalProgressCount(Minecraft.getInstance().player)
+            : 0;
+        BotCommandHelpers.send(context.getSource(), "§6[Bot - Hunt] هدف التجميع الحالي: §e" + progress + "/" + config.getGoalTargetCount()
+            + " §7من §b" + config.getGoalItemId().replace("minecraft:", ""));
+        return 1;
+    }
+
+    private static int executeGoalClear(CommandContext<FabricClientCommandSource> context) {
+        getScopedConfig().clearLootGoal();
+        BotCommandHelpers.send(context.getSource(), "§e[Bot - Hunt] تم إلغاء هدف التجميع بالكمية.");
         return 1;
     }
 
@@ -311,6 +435,10 @@ public final class HuntCommand {
             + " §7| نصف قطر البحث=§e" + c.getPatrolRadius());
         BotCommandHelpers.send(s, "§7السلاح=§b" + c.getWeaponPreference().getArabicName()
             + " §7| النوم الليلي=§b" + c.getNightBehavior().getArabicName());
+        BotCommandHelpers.send(s, "§7الضربات الحرجة=" + (c.isSmartCrits() ? "§aON" : "§cOFF")
+            + " §7| الانسحاب الآمن=" + (c.isAutoRetreat() ? "§aON" : "§cOFF")
+            + " §7| التكاثر التلقائي=" + (c.isAutoBreed() ? "§aON" : "§cOFF")
+            + " §7| الجزّ التلقائي=" + (c.isAutoShear() ? "§aON" : "§cOFF"));
         return 1;
     }
 
@@ -349,6 +477,30 @@ public final class HuntCommand {
     private static int executeSetWeaponPref(CommandContext<FabricClientCommandSource> ctx, HuntConfigManager.WeaponPreference pref) {
         getScopedConfig().setWeaponPreference(pref);
         BotCommandHelpers.send(ctx.getSource(), "§a[Bot - Hunt] تم ضبط أولوية السلاح على: §b" + pref.getArabicName());
+        return 1;
+    }
+
+    private static int executeSetAutoBreed(CommandContext<FabricClientCommandSource> ctx, boolean val) {
+        getScopedConfig().setAutoBreed(val);
+        BotCommandHelpers.send(ctx.getSource(), "§a[Bot - Hunt] التكاثر التلقائي في الحظائر (auto_breed): " + (val ? "§aمفعل" : "§cمعطل"));
+        return 1;
+    }
+
+    private static int executeSetAutoShear(CommandContext<FabricClientCommandSource> ctx, boolean val) {
+        getScopedConfig().setAutoShear(val);
+        BotCommandHelpers.send(ctx.getSource(), "§a[Bot - Hunt] الجزّ التلقائي لـ Sheep (auto_shear): " + (val ? "§aمفعل" : "§cمعطل"));
+        return 1;
+    }
+
+    private static int executeSetSmartCrits(CommandContext<FabricClientCommandSource> ctx, boolean val) {
+        getScopedConfig().setSmartCrits(val);
+        BotCommandHelpers.send(ctx.getSource(), "§a[Bot - Hunt] الضربات الحرجة الذكية (smart_crits): " + (val ? "§aمفعل" : "§cمعطل"));
+        return 1;
+    }
+
+    private static int executeSetAutoRetreat(CommandContext<FabricClientCommandSource> ctx, boolean val) {
+        getScopedConfig().setAutoRetreat(val);
+        BotCommandHelpers.send(ctx.getSource(), "§a[Bot - Hunt] الانسحاب التكتيكي الآمن (auto_retreat): " + (val ? "§aمفعل" : "§cمعطل"));
         return 1;
     }
 

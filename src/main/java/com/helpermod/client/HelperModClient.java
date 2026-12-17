@@ -49,6 +49,7 @@ public class HelperModClient implements ClientModInitializer {
             com.helpermod.bot.FightBotController.getInstance().onTick(client);
             FarmBotController.getInstance().onTick(client);
             MobHuntController.getInstance().onTick(client);
+            com.helpermod.bot.boss.DragonFightController.getInstance().onTick(client);
             com.helpermod.bot.BotFollowController.getInstance().onTick(client);
         });
 

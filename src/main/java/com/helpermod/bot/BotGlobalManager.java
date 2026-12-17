@@ -1,5 +1,6 @@
 package com.helpermod.bot;
 
+import com.helpermod.bot.boss.DragonFightController;
 import com.helpermod.bot.hunt.MobHuntController;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
@@ -81,6 +82,7 @@ public class BotGlobalManager {
     public boolean hasAnyActiveBotActivity() {
         return FarmBotController.getInstance().isFarming()
             || MobHuntController.getInstance().isHunting()
+            || DragonFightController.getInstance().isActive()
             || BotFollowController.getInstance().isFollowing()
             || FightBotController.getInstance().isDefenseMode();
     }
@@ -312,6 +314,7 @@ public class BotGlobalManager {
         FightBotController.getInstance().pauseForUserControl(client);
         FarmBotController.getInstance().pauseForUserControl(client);
         MobHuntController.getInstance().pauseForUserControl(client);
+        DragonFightController.getInstance().pauseForUserControl(client);
         BotFollowController.getInstance().pauseForUserControl(client);
 
         if (client == null) return;
@@ -357,6 +360,9 @@ public class BotGlobalManager {
         }
         if (MobHuntController.getInstance().isHunting()) {
             MobHuntController.getInstance().stop(client);
+        }
+        if (DragonFightController.getInstance().isActive()) {
+            DragonFightController.getInstance().stop(client);
         }
 
         if (BotFollowController.getInstance().isFollowing()) {

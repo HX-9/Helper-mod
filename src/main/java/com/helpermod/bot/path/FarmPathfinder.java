@@ -5,6 +5,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BubbleColumnBlock;
 import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceBlock;
@@ -129,6 +130,8 @@ public class FarmPathfinder {
                 bestNode = current;
             }
 
+            boolean goalSignificantlyAbove = goal.getY() > current.pos.getY() + 2;
+
             // 1. فحص الجيران في الاتجاهات الأربعة (مع الصعود والهبوط)
             for (int[] offset : CARDINAL_OFFSETS) {
                 int nx = current.pos.getX() + offset[0];
@@ -143,9 +146,35 @@ public class FarmPathfinder {
                     }
 
                     if (isValidStep(level, current.pos, candidate, dy, opts.checkStepHeadroom(), opts.allowUnderwater())) {
-                        double stepCost = computeStepCost(level, candidate, dy != 0 ? 1.5 : 1.0, isNightTime, opts.avoidCactusAdjacent());
+                        double stepCost = computeStepCost(level, candidate, dy != 0 ? 1.5 : 1.0, isNightTime, opts.avoidCactusAdjacent(), goalSignificantlyAbove);
                         relaxNeighbor(current, candidate, stepCost, goal, heuristicWeight, allNodes, openSet);
                     }
+                }
+            }
+
+            // 1.5 الحركة العمودية المباشرة داخل مصاعد الماء وأعمدة الفقاعات (الصعود/النزول 1×1)
+            if (isWater(level, current.pos)) {
+                BlockPos up = current.pos.above();
+                if (!closedSet.contains(up) && isValidVerticalWaterStep(level, up, true, opts.allowUnderwater())) {
+                    double upCost;
+                    if (isUpwardBubbleColumn(level, up) || isUpwardBubbleColumn(level, current.pos)) {
+                        upCost = 0.65;
+                    } else if (goal.getY() > current.pos.getY()) {
+                        upCost = 1.35;
+                    } else {
+                        upCost = 4.0;
+                    }
+                    relaxNeighbor(current, up, upCost, goal, heuristicWeight, allNodes, openSet);
+                }
+
+                BlockPos down = current.pos.below();
+                if (opts.allowUnderwater()
+                    && !closedSet.contains(down)
+                    && isWater(level, down)
+                    && !isUpwardBubbleColumn(level, down)
+                    && isValidVerticalWaterStep(level, down, false, true)) {
+                    double downCost = (goal.getY() < current.pos.getY()) ? 2.0 : 8.0;
+                    relaxNeighbor(current, down, downCost, goal, heuristicWeight, allNodes, openSet);
                 }
             }
 
@@ -161,10 +190,10 @@ public class FarmPathfinder {
 
                     BlockPos cornerA = current.pos.offset(dx, 0, 0);
                     BlockPos cornerB = current.pos.offset(0, 0, dz);
-                    if (isSafeDiagonalCorner(level, current.pos, cornerA, opts.allowUnderwater())
-                        && isSafeDiagonalCorner(level, current.pos, cornerB, opts.allowUnderwater())
+                    if (isSafeDiagonalCorner(level, current.pos, cornerA, candidate, opts.allowUnderwater())
+                        && isSafeDiagonalCorner(level, current.pos, cornerB, candidate, opts.allowUnderwater())
                         && isValidStep(level, current.pos, candidate, 0, opts.checkStepHeadroom(), opts.allowUnderwater())) {
-                        double stepCost = computeStepCost(level, candidate, 1.414, isNightTime, opts.avoidCactusAdjacent());
+                        double stepCost = computeStepCost(level, candidate, 1.414, isNightTime, opts.avoidCactusAdjacent(), goalSignificantlyAbove);
                         relaxNeighbor(current, candidate, stepCost, goal, heuristicWeight, allNodes, openSet);
                     }
                 }
@@ -218,14 +247,18 @@ public class FarmPathfinder {
         return best;
     }
 
-    private static double computeStepCost(ClientLevel level, BlockPos candidate, double baseCost, boolean isNightTime, boolean avoidCactusAdjacent) {
+    private static double computeStepCost(ClientLevel level, BlockPos candidate, double baseCost, boolean isNightTime, boolean avoidCactusAdjacent, boolean goalAbove) {
         double stepCost = baseCost;
 
-        // تفضيل الجسور واليابسة بقوة، ثم السباحة على السطح، وتجنب الغوص تحت الماء إلا عند الضرورة القصوى
+        // تفضيل الجسور واليابسة بقوة، مع تشجيع مصاعد الماء/الفقاعات عند الصعود لهدف مرتفع
         boolean feetWater = isWater(level, candidate);
         boolean headWater = isWater(level, candidate.above());
         boolean belowWater = isWater(level, candidate.below());
-        if (headWater) {
+        if (isUpwardBubbleColumn(level, candidate)) {
+            stepCost += 0.5;
+        } else if (goalAbove && isAscendingWaterShaft(level, candidate)) {
+            stepCost += 2.0;
+        } else if (headWater) {
             stepCost += 24.0;
         } else if (feetWater || belowWater) {
             stepCost += 6.0;
@@ -252,29 +285,69 @@ public class FarmPathfinder {
             }
         }
 
-        // تفضيل الممرات البعيدة عن شجيرات التوت والصبار إن وجدت
+        // تفضيل منتصف الأرض والجسور وتجنب المشي على حواف الماء والمنحدرات وشجيرات التوت والصبار
+        boolean isDryStep = !feetWater && !belowWater;
+        boolean berryPenalized = false;
+        boolean cactusPenalized = false;
         for (int[] offsetAdj : CARDINAL_OFFSETS) {
             BlockPos adj = candidate.offset(offsetAdj[0], 0, offsetAdj[1]);
             BlockState adjState = level.getBlockState(adj);
             BlockState adjBelow = level.getBlockState(adj.below());
-            if (adjState.is(Blocks.SWEET_BERRY_BUSH) || adjBelow.is(Blocks.SWEET_BERRY_BUSH)) {
+            if (!berryPenalized && (adjState.is(Blocks.SWEET_BERRY_BUSH) || adjBelow.is(Blocks.SWEET_BERRY_BUSH))) {
                 stepCost += 4.0;
-                break;
+                berryPenalized = true;
             }
-            if (avoidCactusAdjacent && (adjState.is(Blocks.CACTUS) || adjBelow.is(Blocks.CACTUS) || level.getBlockState(adj.above()).is(Blocks.CACTUS))) {
+            if (!cactusPenalized && avoidCactusAdjacent && (adjState.is(Blocks.CACTUS) || adjBelow.is(Blocks.CACTUS) || level.getBlockState(adj.above()).is(Blocks.CACTUS))) {
                 stepCost += 10.0;
-                break;
+                cactusPenalized = true;
+            }
+            if (isDryStep) {
+                if (isWater(level, adj) || isWater(level, adj.below())) {
+                    stepCost += 3.0;
+                } else if (isEdgeDrop(level, adj)) {
+                    stepCost += 2.2;
+                    if (isDeepEdgeDrop(level, adj)) {
+                        stepCost += 1.5;
+                    }
+                }
             }
         }
 
         return stepCost;
     }
 
-    private static boolean isSafeDiagonalCorner(ClientLevel level, BlockPos from, BlockPos corner, boolean allowUnderwater) {
+    private static boolean isEdgeDrop(ClientLevel level, BlockPos adj) {
+        BlockState s0 = level.getBlockState(adj);
+        if (!s0.isAir() && !s0.getCollisionShape(level, adj).isEmpty()) {
+            return false;
+        }
+        BlockState s1 = level.getBlockState(adj.below());
+        if (!s1.isAir() && !s1.getCollisionShape(level, adj.below()).isEmpty()) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isDeepEdgeDrop(ClientLevel level, BlockPos adj) {
+        BlockState s2 = level.getBlockState(adj.below(2));
+        if (!s2.isAir() && !s2.getCollisionShape(level, adj.below(2)).isEmpty()) {
+            return false;
+        }
+        BlockState s3 = level.getBlockState(adj.below(3));
+        return s3.isAir() || s3.getCollisionShape(level, adj.below(3)).isEmpty();
+    }
+
+    private static boolean isSafeDiagonalCorner(ClientLevel level, BlockPos from, BlockPos corner, BlockPos target, boolean allowUnderwater) {
         BlockState state = level.getBlockState(corner);
         if ((isOpenableDoor(state) && !state.getValue(DoorBlock.OPEN))
             || (isOpenableGate(state) && !state.getValue(FenceGateBlock.OPEN))) {
             return false;
+        }
+        // منع القص القطري بمحاذاة الماء عندما يكون البوت يمشي على اليابسة حتى لا ينزلق ويسقط في الماء
+        if (!isWater(level, from) && !isWater(level, target)) {
+            if (isWater(level, corner) || isWater(level, corner.below())) {
+                return false;
+            }
         }
         return isValidStep(level, from, corner, 0, true, allowUnderwater);
     }
@@ -352,7 +425,7 @@ public class FarmPathfinder {
         boolean toHeadWater = isWater(level, to.above());
         boolean toFloorWater = isWater(level, floorPos);
 
-        if (toHeadWater && !allowUnderwater) {
+        if (toHeadWater && !allowUnderwater && !isUpwardBubbleColumn(level, to)) {
             return false;
         }
 
@@ -557,6 +630,39 @@ public class FarmPathfinder {
             || state.is(Blocks.POWDER_SNOW);
     }
 
+    private static boolean isValidVerticalWaterStep(ClientLevel level, BlockPos to, boolean ascending, boolean allowUnderwater) {
+        if (isHazard(level.getBlockState(to)) || isHazard(level.getBlockState(to.above())) || isWaterColumnHazardous(level, to)) {
+            return false;
+        }
+        if (!isFeetPassable(level, to) || !isPassable(level, to.above())) {
+            return false;
+        }
+        if (ascending) {
+            boolean toWater = isWater(level, to);
+            boolean toHeadWater = isWater(level, to.above());
+            if (toHeadWater && !allowUnderwater && !isUpwardBubbleColumn(level, to)) {
+                return false;
+            }
+            return toWater || isWater(level, to.below());
+        }
+        return allowUnderwater && isWater(level, to);
+    }
+
+    public static boolean isUpwardBubbleColumn(ClientLevel level, BlockPos pos) {
+        if (level == null || pos == null) return false;
+        BlockState state = level.getBlockState(pos);
+        return state.is(Blocks.BUBBLE_COLUMN) && !state.getValue(BubbleColumnBlock.DRAG_DOWN);
+    }
+
+    /**
+     * التحقق مما إذا كانت البلوكة جزءاً من عمود ماء صاعد (3 بلوكات ماء متتالية على الأقل دون ماغما).
+     */
+    public static boolean isAscendingWaterShaft(ClientLevel level, BlockPos pos) {
+        if (level == null || pos == null) return false;
+        if (isWaterColumnHazardous(level, pos)) return false;
+        return isWater(level, pos) && isWater(level, pos.above()) && isWater(level, pos.above(2));
+    }
+
     public static boolean isWater(ClientLevel level, BlockPos pos) {
         BlockState state = level.getBlockState(pos);
         return state.is(Blocks.WATER) || state.getFluidState().is(net.minecraft.tags.FluidTags.WATER);
@@ -611,7 +717,7 @@ public class FarmPathfinder {
         double az = Math.abs(a.getZ() - b.getZ());
         double dmin = Math.min(ax, az);
         double dmax = Math.max(ax, az);
-        return (dmax - dmin) + 1.414 * dmin + ay * 0.75;
+        return (dmax - dmin) + 1.414 * dmin + ay;
     }
 
     private static List<BlockPos> reconstructPath(PathNode endNode) {

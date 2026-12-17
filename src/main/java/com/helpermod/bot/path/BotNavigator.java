@@ -79,11 +79,16 @@ public class BotNavigator {
     private int airRiseStuckTicks = 0;
     private double lastAirRecoveryY = Double.NaN;
 
-    // توجيه المراحل المتدرجة للأهداف البعيدة (> 36 بلوكة مثل 200+ بلوكة) لتجنب استهلاك عقد A* أو تخطي الشانكات
+    // توجيه المراحل المتدرجة للأهداف البعيدة (> 24 بلوكة مثل 200+ بلوكة) لتجنب استهلاك عقد A* أو تخطي الشانكات
     private Vec3 longRangeWaypoint = null;
     private Vec3 longRangeDestAnchor = null;
     private int longRangeWaypointTicks = 0;
     private int longRangeFlankIndex = 0;
+
+    // توجيه مصاعد الماء (Water Elevators) للأهداف المرتفعة جداً (مثل قائد أعلى بـ 100 بلوكة في السماء)
+    private BlockPos activeElevatorColumn = null;
+    private int activeElevatorTopY = 0;
+    private int elevatorScanCooldown = 0;
 
     public List<BlockPos> getCurrentPath() {
         return Collections.unmodifiableList(currentPath);
@@ -113,6 +118,7 @@ public class BotNavigator {
         if (doorInteractCooldown > 0) doorInteractCooldown--;
         if (jumpCooldown > 0) jumpCooldown--;
         if (airEscapeRecalcCooldown > 0) airEscapeRecalcCooldown--;
+        if (elevatorScanCooldown > 0) elevatorScanCooldown--;
     }
 
     public void reset(Minecraft client) {
@@ -134,6 +140,7 @@ public class BotNavigator {
         airRiseStuckTicks = 0;
         lastAirRecoveryY = Double.NaN;
         clearLongRangeWaypoint();
+        clearElevatorState();
         BotEquipmentHelper.releaseMovementKeys(client);
     }
 
@@ -143,7 +150,13 @@ public class BotNavigator {
         pathRecalcCooldown = 0;
         lastStepBlockedUnreachable = false;
         clearLongRangeWaypoint();
+        clearElevatorState();
         resetDoorState(null);
+    }
+
+    private void clearElevatorState() {
+        activeElevatorColumn = null;
+        activeElevatorTopY = 0;
     }
 
     private void clearLongRangeWaypoint() {
@@ -242,23 +255,72 @@ public class BotNavigator {
             return NavResult.ARRIVED;
         }
 
-        // تقسيم المسافات البعيدة (> 24 بلوكة) إلى مراحل وسطية، وتفعيل نقاط وسطية التفافية للمسافات المتوسطة (> 12 بلوكة) عند تعذر المسار المباشر
-        boolean longRangeMode = horizDistSq > 24.0 * 24.0;
-        boolean mediumRangeFallbackActive = !longRangeMode && horizDistSq > 12.0 * 12.0 && longRangeWaypoint != null;
-        boolean useStagedWaypoint = longRangeMode || mediumRangeFallbackActive;
+        // 1.5 الصعود المباشر داخل مصعد الماء عندما يكون الهدف أعلى والـ Bot داخل عمود ماء صاعد بالفعل
+        double verticalToDest = destination.y - player.getY();
+        if (verticalToDest >= 1.8 && isInsideAscendingWaterElevator(level, player)) {
+            clearElevatorState();
+            clearLongRangeWaypoint();
+            currentPath.clear();
+            lastGoalPos = null;
+            rideAscendingWaterElevator(client, player, level, destination, maxTurnSpeed, rotateLook);
+            return NavResult.MOVING;
+        }
+
+        // 1.6 عند وجود فرق ارتفاع كبير للأعلى (>= 6 بلوكات): توجيه البوت إلى أقرب مصعد ماء صالح إن وجد
         Vec3 effectiveDestination = destination;
+        boolean usingWaterElevatorApproach = false;
+        if (verticalToDest >= 6.0) {
+            if (activeElevatorColumn != null) {
+                boolean stillValid = FarmPathfinder.isWater(level, activeElevatorColumn)
+                    && !FarmPathfinder.isWaterColumnHazardous(level, activeElevatorColumn)
+                    && player.getY() < activeElevatorTopY - 1.0;
+                if (!stillValid) {
+                    clearElevatorState();
+                }
+            }
+            if (activeElevatorColumn == null && elevatorScanCooldown <= 0) {
+                boolean pathReachesHigh = !currentPath.isEmpty()
+                    && currentPath.get(currentPath.size() - 1).getY() >= destination.y - 4.0;
+                if (!pathReachesHigh) {
+                    WaterElevatorTarget found = findBestWaterElevator(level, player.blockPosition(), destination, 40);
+                    if (found != null) {
+                        activeElevatorColumn = found.entryWaterPos();
+                        activeElevatorTopY = found.topY();
+                        currentPath.clear();
+                        lastGoalPos = null;
+                        clearLongRangeWaypoint();
+                    }
+                    elevatorScanCooldown = 30;
+                }
+            }
+            if (activeElevatorColumn != null) {
+                effectiveDestination = Vec3.atBottomCenterOf(activeElevatorColumn);
+                usingWaterElevatorApproach = true;
+            }
+        } else if (activeElevatorColumn != null) {
+            clearElevatorState();
+        }
+
+        // تقسيم المسافات البعيدة (> 24 بلوكة) إلى مراحل وسطية، وتفعيل نقاط وسطية التفافية للمسافات المتوسطة (> 12 بلوكة) عند تعذر المسار المباشر
+        double effDx = effectiveDestination.x - player.getX();
+        double effDz = effectiveDestination.z - player.getZ();
+        double effHorizDistSq = effDx * effDx + effDz * effDz;
+        boolean longRangeMode = effHorizDistSq > 24.0 * 24.0;
+        boolean mediumRangeFallbackActive = !longRangeMode && effHorizDistSq > 12.0 * 12.0 && longRangeWaypoint != null;
+        boolean useStagedWaypoint = longRangeMode || mediumRangeFallbackActive;
+        Vec3 navGoalDestination = effectiveDestination;
         int effectiveMaxNodes = maxNodes;
         if (useStagedWaypoint) {
             effectiveMaxNodes = Math.max(maxNodes, 6000);
             boolean reachedSubGoal = longRangeWaypoint == null
                 || longRangeDestAnchor == null
-                || longRangeDestAnchor.distanceToSqr(destination) > 16.0 * 16.0
+                || longRangeDestAnchor.distanceToSqr(navGoalDestination) > 16.0 * 16.0
                 || player.position().distanceToSqr(longRangeWaypoint) <= 6.5 * 6.5
                 || longRangeWaypointTicks > (longRangeMode ? 180 : 120);
             if (reachedSubGoal) {
                 if (longRangeMode) {
-                    longRangeDestAnchor = destination;
-                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
+                    longRangeDestAnchor = navGoalDestination;
+                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, navGoalDestination, longRangeFlankIndex);
                     longRangeWaypointTicks = 0;
                     currentPath.clear();
                     lastGoalPos = null;
@@ -275,6 +337,9 @@ public class BotNavigator {
             }
         } else if (longRangeWaypoint != null) {
             clearLongRangeWaypoint();
+        }
+        if (usingWaterElevatorApproach) {
+            effectiveMaxNodes = Math.max(effectiveMaxNodes, 8000);
         }
 
         BlockPos goalPos = BlockPos.containing(effectiveDestination.x, effectiveDestination.y, effectiveDestination.z);
@@ -314,10 +379,10 @@ public class BotNavigator {
                     }
                 }
             } else {
-                if (useStagedWaypoint || horizDistSq > 12.0 * 12.0) {
-                    longRangeDestAnchor = destination;
+                if (useStagedWaypoint || effHorizDistSq > 12.0 * 12.0) {
+                    longRangeDestAnchor = navGoalDestination;
                     longRangeFlankIndex = (longRangeFlankIndex + 1) % 9;
-                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
+                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, navGoalDestination, longRangeFlankIndex);
                     longRangeWaypointTicks = 0;
                     lastGoalPos = null;
                 }
@@ -329,14 +394,16 @@ public class BotNavigator {
         boolean inWater = isEntityInWater(level, player);
         Vec3 nextTarget;
         if (!currentPath.isEmpty()) {
-            // تنعيم آمن: تخطي العقدة 0 فقط إذا كانت العقدة 1 قريبة وآمنة ومكشوفة بدون حفر أو حوائط
+            // تنعيم آمن: تخطي العقدة 0 فقط إذا كانت العقدة 1 قريبة وآمنة ومكشوفة بدون حفر أو حوائط أو قص فوق الماء
             if (currentPath.size() >= 2) {
                 BlockPos node1 = currentPath.get(1);
                 double d1x = player.getX() - (node1.getX() + 0.5);
                 double d1z = player.getZ() - (node1.getZ() + 0.5);
+                boolean dryShortcut = !inWater && !FarmPathfinder.isWater(level, node1) && !FarmPathfinder.isWater(level, node1.below());
                 if (d1x * d1x + d1z * d1z < 1.15
                     && Math.abs(player.getY() - node1.getY()) < 0.6
-                    && isDirectGroundStepSafe(level, player.position(), Vec3.atBottomCenterOf(node1), 2.5)) {
+                    && isDirectGroundStepSafe(level, player.position(), Vec3.atBottomCenterOf(node1), 2.5)
+                    && (!dryShortcut || !hasWaterAlongSegment(level, player.position(), Vec3.atBottomCenterOf(node1)))) {
                     currentPath.remove(0);
                 }
             }
@@ -356,8 +423,8 @@ public class BotNavigator {
                     nextNode = currentPath.get(0);
                     nextTarget = new Vec3(nextNode.getX() + 0.5, nextNode.getY(), nextNode.getZ() + 0.5);
                 } else if (longRangeMode) {
-                    longRangeDestAnchor = destination;
-                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
+                    longRangeDestAnchor = navGoalDestination;
+                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, navGoalDestination, longRangeFlankIndex);
                     longRangeWaypointTicks = 0;
                     lastGoalPos = null;
                     return NavResult.MOVING;
@@ -380,10 +447,10 @@ public class BotNavigator {
             // إذا لم يجد A* أي مسار، لا نتجه بخط مستقيم إلا إذا كان الخط المباشر قصيراً وآمناً بالكامل
             if (isDirectGroundStepSafe(level, player.position(), effectiveDestination, 6.0)) {
                 nextTarget = effectiveDestination;
-            } else if (longRangeMode || horizDistSq > 12.0 * 12.0) {
-                longRangeDestAnchor = destination;
+            } else if (longRangeMode || effHorizDistSq > 12.0 * 12.0) {
+                longRangeDestAnchor = navGoalDestination;
                 longRangeFlankIndex = (longRangeFlankIndex + 1) % 9;
-                longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
+                longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, navGoalDestination, longRangeFlankIndex);
                 longRangeWaypointTicks = 0;
                 lastGoalPos = null;
                 BotEquipmentHelper.releaseMovementKeys(client);
@@ -403,6 +470,187 @@ public class BotNavigator {
         // 6. تنفيذ الحركة الآمنة مع فحص المخاطر والسقوط والسباحة والغوص وحماية التربة الزراعية
         executeMove(client, player, level, nextTarget.x, nextTarget.y, nextTarget.z, allowSprint, isEating, maxTurnSpeed, rotateLook, protectFarmSoil);
         return NavResult.MOVING;
+    }
+
+    private record WaterElevatorTarget(BlockPos entryWaterPos, int topY, boolean isBubbleColumn) {}
+
+    private static boolean isInsideAscendingWaterElevator(ClientLevel level, LocalPlayer player) {
+        if (level == null || player == null) return false;
+        BlockPos feet = player.blockPosition();
+        if (FarmPathfinder.isWaterColumnHazardous(level, feet)) {
+            return false;
+        }
+        if (FarmPathfinder.isUpwardBubbleColumn(level, feet) || FarmPathfinder.isUpwardBubbleColumn(level, feet.above())) {
+            return true;
+        }
+        return FarmPathfinder.isWater(level, feet)
+            && FarmPathfinder.isWater(level, feet.above())
+            && FarmPathfinder.isPassable(level, feet.above(2));
+    }
+
+    private static void rideAscendingWaterElevator(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            Vec3 destination,
+            float maxTurnSpeed,
+            boolean rotateLook) {
+        client.options.keyShift.setDown(false);
+        client.options.keySprint.setDown(false);
+        player.setSprinting(false);
+        client.options.keyLeft.setDown(false);
+        client.options.keyRight.setDown(false);
+        client.options.keyDown.setDown(false);
+
+        BlockPos col = player.blockPosition();
+        double cx = col.getX() + 0.5;
+        double cz = col.getZ() + 0.5;
+        double dx = cx - player.getX();
+        double dz = cz - player.getZ();
+        double offSq = dx * dx + dz * dz;
+
+        if (offSq > 0.05) {
+            if (rotateLook) {
+                BotEquipmentHelper.smoothLookAt(player, cx, player.getEyeY() + 0.6, cz, maxTurnSpeed);
+            }
+            client.options.keyUp.setDown(true);
+        } else {
+            client.options.keyUp.setDown(false);
+            if (rotateLook && destination != null) {
+                BotEquipmentHelper.smoothLookAt(player, destination.x, player.getEyeY() + 0.8, destination.z, maxTurnSpeed);
+            }
+        }
+        client.options.keyJump.setDown(true);
+    }
+
+    private static WaterElevatorTarget findBestWaterElevator(ClientLevel level, BlockPos playerPos, Vec3 destination, int radius) {
+        if (level == null || playerPos == null || destination == null) return null;
+
+        WaterElevatorTarget best = null;
+        double bestScore = Double.MAX_VALUE;
+        int minY = level.getMinY();
+        int maxScanTopY = Math.min(level.getMaxY() - 2, Math.max((int) Math.ceil(destination.y) + 6, playerPos.getY() + 160));
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+        for (int rx = -radius; rx <= radius; rx++) {
+            for (int rz = -radius; rz <= radius; rz++) {
+                int x = playerPos.getX() + rx;
+                int z = playerPos.getZ() + rz;
+
+                // فحص سريع للعمود حول مستوى اللاعب لاكتشاف أي عمود ماء/فقاعات دون إهدار الأداء
+                BlockPos seedWater = null;
+                for (int dy = -4; dy <= 6; dy += 2) {
+                    BlockPos probe = new BlockPos(x, playerPos.getY() + dy, z);
+                    if (FarmPathfinder.isWater(level, probe) && !FarmPathfinder.isWaterColumnHazardous(level, probe)) {
+                        seedWater = probe;
+                        break;
+                    }
+                }
+                if (seedWater == null) continue;
+
+                // تتبع العمود للأسفل للتأكد من عدم وجود ماغما ساحبة وإيجاد القاعدة
+                int baseY = seedWater.getY();
+                boolean hazardous = false;
+                while (baseY > minY + 1) {
+                    BlockPos below = new BlockPos(x, baseY - 1, z);
+                    BlockState belowState = level.getBlockState(below);
+                    if (belowState.is(Blocks.MAGMA_BLOCK) || FarmPathfinder.isHazard(belowState)) {
+                        hazardous = true;
+                        break;
+                    }
+                    if (!FarmPathfinder.isWater(level, below)) {
+                        break;
+                    }
+                    baseY--;
+                    if (seedWater.getY() - baseY > 24) break;
+                }
+                if (hazardous) continue;
+
+                // تتبع العمود للأعلى لإيجاد قمة المصعد المائي
+                int topY = seedWater.getY();
+                boolean hasBubble = FarmPathfinder.isUpwardBubbleColumn(level, seedWater);
+                while (topY < maxScanTopY) {
+                    BlockPos above = new BlockPos(x, topY + 1, z);
+                    if (!FarmPathfinder.isWater(level, above)) {
+                        break;
+                    }
+                    if (!hasBubble && FarmPathfinder.isUpwardBubbleColumn(level, above)) {
+                        hasBubble = true;
+                    }
+                    topY++;
+                }
+
+                // يجب أن يصعد العمود فعلاً لمسافة مفيدة (>= 4 بلوكات) وفوق ارتفاع اللاعب
+                if (topY - baseY < 4 || topY < playerPos.getY() + 4) {
+                    continue;
+                }
+
+                // البحث عن مدخل صالح للعمود قريب من مستوى اللاعب
+                BlockPos entryPos = null;
+                int minEntryY = Math.max(baseY, playerPos.getY() - 5);
+                int maxEntryY = Math.min(topY - 2, playerPos.getY() + 6);
+                for (int ey = minEntryY; ey <= maxEntryY; ey++) {
+                    BlockPos cand = new BlockPos(x, ey, z);
+                    if (!FarmPathfinder.isFeetPassable(level, cand) || !FarmPathfinder.isPassable(level, cand.above())) {
+                        continue;
+                    }
+                    for (int[] d : dirs) {
+                        BlockPos side = cand.offset(d[0], 0, d[1]);
+                        if (FarmPathfinder.isFeetPassable(level, side)
+                            && FarmPathfinder.isPassable(level, side.above())
+                            && (hasSafeFloorAt(level, side.below()) || FarmPathfinder.isWater(level, side) || FarmPathfinder.isWater(level, side.below()))) {
+                            entryPos = cand;
+                            break;
+                        }
+                    }
+                    if (entryPos != null) break;
+                }
+                if (entryPos == null) continue;
+
+                // التحقق من وجود مخرج صالح قرب قمة المصعد
+                boolean hasExit = false;
+                for (int exitY = topY; exitY <= topY + 1 && !hasExit; exitY++) {
+                    BlockPos topNode = new BlockPos(x, exitY, z);
+                    for (int[] d : dirs) {
+                        BlockPos side = topNode.offset(d[0], 0, d[1]);
+                        if (FarmPathfinder.isFeetPassable(level, side)
+                            && FarmPathfinder.isPassable(level, side.above())
+                            && (hasSafeFloorAt(level, side.below()) || FarmPathfinder.isWater(level, side))) {
+                            hasExit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasExit) continue;
+
+                double distToEntry = Math.sqrt(rx * rx + rz * rz);
+                double heightGapAtTop = Math.abs(destination.y - topY);
+                double topHorizToDest = Math.hypot(destination.x - (x + 0.5), destination.z - (z + 0.5));
+                double score = distToEntry * 1.2 + heightGapAtTop * 1.8 + topHorizToDest * 0.35 - (hasBubble ? 30.0 : 0.0);
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = new WaterElevatorTarget(entryPos.immutable(), topY, hasBubble);
+                }
+            }
+        }
+        return best;
+    }
+
+    private static boolean hasWaterAlongSegment(ClientLevel level, Vec3 from, Vec3 to) {
+        if (level == null || from == null || to == null) return false;
+        double dx = to.x - from.x;
+        double dz = to.z - from.z;
+        double horizDist = Math.sqrt(dx * dx + dz * dz);
+        int steps = Math.max(2, (int) Math.ceil(horizDist / 0.35));
+        int y = (int) Math.floor(from.y + 0.1);
+        for (int i = 1; i <= steps; i++) {
+            double f = (double) i / steps;
+            BlockPos pos = BlockPos.containing(from.x + dx * f, y, from.z + dz * f);
+            if (FarmPathfinder.isWater(level, pos) || FarmPathfinder.isWater(level, pos.below())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Vec3 pickLongRangeIntermediateWaypoint(ClientLevel level, LocalPlayer player, Vec3 destination, int startFlankIndex) {
@@ -1200,7 +1448,7 @@ public class BotNavigator {
      */
     public static boolean hasOpenWaterSurfaceAbove(ClientLevel level, BlockPos pos) {
         if (level == null || pos == null) return false;
-        for (int dy = 1; dy <= 24; dy++) {
+        for (int dy = 1; dy <= 140; dy++) {
             BlockPos check = pos.above(dy);
             if (FarmPathfinder.isWater(level, check)) {
                 continue;

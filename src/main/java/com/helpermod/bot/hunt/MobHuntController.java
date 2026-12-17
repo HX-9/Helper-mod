@@ -8,6 +8,7 @@ import com.helpermod.bot.FarmAreaManager;
 import com.helpermod.bot.FarmBotController;
 import com.helpermod.bot.FarmGearManager;
 import com.helpermod.bot.FightBotController;
+import com.helpermod.bot.boss.EndermanCombatHelper;
 import com.helpermod.bot.combat.BotCombatManager;
 import com.helpermod.bot.combat.RangedCombatHelper;
 import com.helpermod.bot.food.BotFoodManager;
@@ -20,7 +21,9 @@ import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityType;
@@ -37,6 +40,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.BedBlock;
@@ -44,6 +48,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -70,10 +75,12 @@ public class MobHuntController {
 
     public enum HuntStage {
         SEARCH_AND_HUNT("1. البحث والصيد"),
+        BREED_AND_SHEAR("1.5. تكاثر وجزّ الحظائر"),
         COLLECT_DROPS("2. تجميع الغنائم"),
         PATROL_SWEEP("3. الدورية والتمشيط"),
         DEPOSIT_LOOT("4. تفريغ الغنائم في الصندوق"),
-        SLEEP("5. النوم في السرير");
+        SLEEP("5. النوم في السرير"),
+        RETREAT("6. انسحاب تكتيكي آمن");
 
         private final String arabicName;
 
@@ -88,6 +95,7 @@ public class MobHuntController {
 
     private final BotNavigator huntNavigator = new BotNavigator();
     private final RangedCombatHelper rangedHelper = new RangedCombatHelper();
+    private final EndermanCombatHelper endermanHelper = new EndermanCombatHelper();
 
     private boolean running = false;
     private HuntConfigManager.HuntMode activeMode = HuntConfigManager.HuntMode.PATROL;
@@ -122,6 +130,7 @@ public class MobHuntController {
     private int lootOpenCooldownTicks = 0;
     private int lootChestAimTicks = 0;
     private int lootDepositKeptAmmoSlot = -1;
+    private int lootDepositGoalBeforeCount = 0;
     private int totalLootMovedInCycle = 0;
     private int lootDepositRetryCooldownTicks = 0;
     private boolean fullChestWarned = false;
@@ -145,6 +154,27 @@ public class MobHuntController {
     private BlockPos targetBedPos = null;
     private boolean bedAlertSent = false;
     private int killCount = 0;
+
+    // إحصائيات الجلسة، الأهداف بالكمية، ذاكرة النقاط الغنية، والتكاثر والجز والانسحاب
+    private long sessionStartMs = 0L;
+    private int sessionDepositedItems = 0;
+    private int goalDepositedCount = 0;
+    private int goalBaselineInventoryCount = 0;
+    private boolean goalCompletedPendingDeposit = false;
+    private int breedCount = 0;
+    private int shearCount = 0;
+    private int comboKillsWithoutCollect = 0;
+    private final List<BlockPos> huntHotspots = new ArrayList<>();
+    private int hotspotVisitCounter = 0;
+    private final Map<UUID, Integer> recentlyBredAnimals = new HashMap<>();
+    private final Map<UUID, Integer> recentlyShearedSheep = new HashMap<>();
+    private int breedInteractCooldown = 0;
+    private int breedStageTicks = 0;
+    private int critJumpWaitTicks = 0;
+    private int rangedStrafeTicks = 0;
+    private boolean rangedStrafeRight = true;
+    private int retreatTicks = 0;
+    private String retreatReason = null;
 
     private MobHuntController() {}
 
@@ -170,6 +200,30 @@ public class MobHuntController {
 
     public int getKillCount() {
         return killCount;
+    }
+
+    public int getSessionDepositedItems() {
+        return sessionDepositedItems;
+    }
+
+    public int getBreedCount() {
+        return breedCount;
+    }
+
+    public int getShearCount() {
+        return shearCount;
+    }
+
+    public long getSessionDurationSeconds() {
+        if (!running || sessionStartMs <= 0L) return 0L;
+        return Math.max(1L, (System.currentTimeMillis() - sessionStartMs) / 1000L);
+    }
+
+    public int getGoalProgressCount(LocalPlayer player) {
+        HuntConfigManager config = HuntConfigManager.getInstance();
+        if (!config.hasLootGoal() || player == null) return 0;
+        int inInv = countItemByCanonicalId(player, config.getGoalItemId());
+        return Math.max(0, (inInv - goalBaselineInventoryCount) + goalDepositedCount);
     }
 
     public void start(Minecraft client, HuntConfigManager.HuntMode requestedMode) {
@@ -242,9 +296,24 @@ public class MobHuntController {
         this.homePos = client.player.blockPosition().immutable();
         this.lastContextSignature = buildContextSignature(client);
         this.killCount = 0;
+        this.sessionStartMs = System.currentTimeMillis();
+        this.sessionDepositedItems = 0;
+        this.goalDepositedCount = 0;
+        this.goalBaselineInventoryCount = config.hasLootGoal()
+            ? countItemByCanonicalId(client.player, config.getGoalItemId())
+            : 0;
+        this.goalCompletedPendingDeposit = false;
+        this.breedCount = 0;
+        this.shearCount = 0;
+        this.comboKillsWithoutCollect = 0;
+        this.huntHotspots.clear();
+        this.hotspotVisitCounter = 0;
 
+        String goalTag = config.hasLootGoal()
+            ? " §7| الهدف: §e" + config.getGoalTargetCount() + "× " + config.getGoalItemId().replace("minecraft:", "")
+            : "";
         sendChatMessage(client, "§a[Bot - Hunt] تم تشغيل وضع تجميع وصيد الموبات (§e" + activeMode.getArabicName() + "§a)!"
-            + " §7(الأهداف: §b" + config.getTargetMobIds().size() + "§7)");
+            + " §7(الأهداف: §b" + config.getTargetMobIds().size() + "§7)" + goalTag);
         if (!BotGlobalManager.getInstance().isBotEnabled()) {
             sendChatMessage(client, "§e[Bot - Hunt] تنبيه: الوضع العام للمود متوقف حالياً (/bot mode off). فعّله عبر: §b/bot mode on");
         }
@@ -258,6 +327,7 @@ public class MobHuntController {
         if (!running) return;
         huntNavigator.reset(client);
         rangedHelper.reset(client);
+        endermanHelper.reset();
         isEating = false;
         eatingTicks = 0;
         lastFoodLevel = -1;
@@ -296,6 +366,7 @@ public class MobHuntController {
     private void resetRuntimeState(Minecraft client) {
         huntNavigator.reset(client);
         rangedHelper.reset(client);
+        endermanHelper.reset();
         if (client != null && client.options != null) {
             BotEquipmentHelper.releaseMovementKeys(client);
             client.options.keyUse.setDown(false);
@@ -347,6 +418,16 @@ public class MobHuntController {
         nightTicks = 0;
         targetBedPos = null;
         bedAlertSent = false;
+        recentlyBredAnimals.clear();
+        recentlyShearedSheep.clear();
+        breedInteractCooldown = 0;
+        breedStageTicks = 0;
+        critJumpWaitTicks = 0;
+        rangedStrafeTicks = 0;
+        retreatTicks = 0;
+        retreatReason = null;
+        comboKillsWithoutCollect = 0;
+        goalCompletedPendingDeposit = false;
     }
 
     private String buildContextSignature(Minecraft client) {
@@ -381,6 +462,7 @@ public class MobHuntController {
 
         tickTimers();
         huntNavigator.tickCooldowns();
+        endermanHelper.tickCooldowns();
 
         // 0. حراسة التنفس تحت الماء قبل أي حركة أو نوم
         if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.60) {
@@ -419,6 +501,34 @@ public class MobHuntController {
             return;
         }
 
+        // 0.5 فحص اكتمال هدف الغنيمة بالكمية (Loot Goal / Quota)
+        HuntConfigManager config = HuntConfigManager.getInstance();
+        if (config.hasLootGoal() && !goalCompletedPendingDeposit
+                && currentStage != HuntStage.DEPOSIT_LOOT
+                && getGoalProgressCount(player) >= config.getGoalTargetCount()) {
+            goalCompletedPendingDeposit = true;
+            sendChatMessage(client, "§a[Bot - Hunt] تم تحقيق هدف الصيد بنجاح! (§e"
+                + getGoalProgressCount(player) + "/" + config.getGoalTargetCount()
+                + " §aمن §b" + config.getGoalItemId().replace("minecraft:", "")
+                + "§a | القتلى: §e" + killCount + "§a)");
+            if (hasAnyDepositableHuntLoot(player) && tryStartDepositCycle(client, player, level, config)) {
+                return;
+            }
+            stop(client);
+            return;
+        }
+
+        // معالجة مرحلة الانسحاب التكتيكي الآمن إن كانت نشطة أو لازمة
+        if (currentStage == HuntStage.RETREAT) {
+            handleRetreatStage(client, player, level, gameMode, config);
+            return;
+        }
+        if (config.isAutoRetreat() && currentStage != HuntStage.DEPOSIT_LOOT && currentStage != HuntStage.SLEEP
+                && shouldTriggerTacticalRetreat(player)) {
+            startTacticalRetreat(client, player, gameMode);
+            return;
+        }
+
         // معالجة مرحلة النوم إن كانت نشطة (الاستيقاظ فوراً عند وجود مهاجم لحماية النفس)
         if (currentStage == HuntStage.SLEEP) {
             if (!selfDefenseAttackers.isEmpty()) {
@@ -448,7 +558,6 @@ public class MobHuntController {
         }
 
         // مراقبة الليل للاستيقاظ أو التوجه للنوم حسب إعدادات القائمة
-        HuntConfigManager config = HuntConfigManager.getInstance();
         boolean isNight = FarmAreaManager.isBedDimensionSupported(level) && (level.isThundering() || level.getSkyDarken() >= 4);
         if (isNight && shouldSleepAtNight(config)) {
             nightTicks++;
@@ -496,6 +605,7 @@ public class MobHuntController {
 
         // تنفيذ المرحلة الحالية للصيد
         switch (currentStage) {
+            case BREED_AND_SHEAR -> handleBreedAndShearStage(client, player, level, gameMode, config);
             case COLLECT_DROPS -> handleCollectDropsStage(client, player, level, config);
             case PATROL_SWEEP -> handlePatrolSweepStage(client, player, level, gameMode, config);
             default -> handleSearchAndHuntStage(client, player, level, gameMode, config);
@@ -512,6 +622,8 @@ public class MobHuntController {
         if (creeperJumpCooldown > 0) creeperJumpCooldown--;
         if (lootOpenCooldownTicks > 0) lootOpenCooldownTicks--;
         if (lootDepositRetryCooldownTicks > 0) lootDepositRetryCooldownTicks--;
+        if (breedInteractCooldown > 0) breedInteractCooldown--;
+        if (critJumpWaitTicks > 0) critJumpWaitTicks--;
         ignoredDropResetTicks++;
         if (ignoredDropResetTicks >= 600) {
             ignoredDropResetTicks = 0;
@@ -519,6 +631,8 @@ public class MobHuntController {
         }
         decrementExpiringMap(unreachableTargets);
         decrementExpiringMap(selfDefenseAttackers);
+        decrementExpiringMap(recentlyBredAnimals);
+        decrementExpiringMap(recentlyShearedSheep);
     }
 
     private static void decrementExpiringMap(Map<UUID, Integer> map) {
@@ -724,6 +838,15 @@ public class MobHuntController {
                 return;
             }
 
+            // في وضع ZONE: تنفيذ التكاثر والجز التلقائي للحظائر عند عدم وجود أهداف للذبح حالياً
+            if (activeMode == HuntConfigManager.HuntMode.ZONE
+                    && !config.getActiveZones().isEmpty()
+                    && hasPendingBreedOrShearTask(player, level, config)) {
+                currentStage = HuntStage.BREED_AND_SHEAR;
+                breedStageTicks = 0;
+                return;
+            }
+
             if (activeMode == HuntConfigManager.HuntMode.PATROL
                     || (activeMode == HuntConfigManager.HuntMode.ZONE && !config.getActiveZones().isEmpty())) {
                 currentStage = HuntStage.PATROL_SWEEP;
@@ -769,6 +892,7 @@ public class MobHuntController {
             : (lastAttackedTargetPos != null ? lastAttackedTargetPos : player.blockPosition());
         killCount++;
         lastKillCenter = killPos;
+        recordHuntHotspot(killPos);
         unreachableTargets.remove(lastAttackedTargetUUID);
         selfDefenseAttackers.remove(lastAttackedTargetUUID);
         if (lockedTargetUUID != null && lockedTargetUUID.equals(lastAttackedTargetUUID)) {
@@ -778,6 +902,13 @@ public class MobHuntController {
         lastAttackedTargetUUID = null;
         lastAttackedTargetPos = null;
         rangedHelper.reset(client, player, gameMode);
+
+        // الصيد المتتابع (Combo Hunting): إذا كان هناك هدف آخر قريب جداً (< 7.5 بلوكات) نكمل الصيد ثم نجمع كل الغنائم دفعة واحدة
+        if (!isInventoryFull(player) && comboKillsWithoutCollect < 3 && hasNearbyComboTarget(player, level, config, 7.5)) {
+            comboKillsWithoutCollect++;
+            return false;
+        }
+        comboKillsWithoutCollect = 0;
         currentStage = HuntStage.COLLECT_DROPS;
         pendingDropWaitTicks = 30;
         dropStuckTicks = 0;
@@ -1000,14 +1131,29 @@ public class MobHuntController {
         boolean inMeleeReach = eyeDist <= 2.95 && distToTarget <= 3.6;
 
         // 1. استخدام السلاح بعيد المدى فقط للوحوش المعادية البعيدة أو في وضع SPOT أو عند تعذر الوصول البري،
-        // أما الحيوانات المسالمة فيُفضل مطاردتها بالسيف مباشرة لاكتساب Looting والبقاء فوق الغنائم
+        // مع منع القوس تماماً ضد Enderman لأنه يتفادى المقذوفات، وتفضيل القتال القريب للحيوانات لاكتساب Looting
         boolean isSelfDefense = selfDefenseAttackers.containsKey(target.getUUID());
         boolean unreachableMelee = unreachableTargets.containsKey(target.getUUID());
         boolean incomingProj = arrowDefenseCooldown > 0;
-        boolean preferRanged = activeMode == HuntConfigManager.HuntMode.SPOT
+        boolean isEnderman = EndermanCombatHelper.isEnderman(target);
+        if (isEnderman) {
+            boolean waterEmergency = player.getHealth() <= 10.5f
+                || EndermanCombatHelper.countNearbyEndermen(level, player, 6.0) >= 2;
+            if (endermanHelper.tickSafeWaterShield(client, player, level, gameMode, waterEmergency)) {
+                return;
+            }
+            if (!inMeleeReach && !endermanHelper.hasActiveWaterShield() && endermanHelper.tryAggroPull(player, target)) {
+                return;
+            }
+        } else if (endermanHelper.hasActiveWaterShield()) {
+            if (endermanHelper.pickupActiveWaterIfAny(client, player, level, gameMode)) {
+                return;
+            }
+        }
+        boolean preferRanged = !isEnderman && (activeMode == HuntConfigManager.HuntMode.SPOT
             || unreachableMelee
             || (target instanceof Creeper && distToTarget >= 5.0)
-            || ((target instanceof Monster || isSelfDefense) && distToTarget >= 5.5);
+            || ((target instanceof Monster || isSelfDefense) && distToTarget >= 5.5));
         if (!inMeleeReach && preferRanged) {
             RangedCombatHelper.RangedStatus rangedStatus = rangedHelper.tickRangedAttack(
                 client, player, level, gameMode, target, null, incomingProj, unreachableMelee
@@ -1030,13 +1176,24 @@ public class MobHuntController {
             rangedHelper.reset(client, player, gameMode);
         }
 
-        // 2. تجهيز السلاح القريب المناسب (الأقوى + Looting مع حماية الحلفاء من Sweeping Edge)
+        // 2. تجهيز السلاح القريب المناسب (الأقوى + تبديل تلقائي لسيف Looting في الضربة القاتلة)
         boolean useSword = selectHuntMeleeWeapon(player, level, gameMode, config, target);
 
         if (inMeleeReach) {
             huntNavigator.clearPathOnly();
-            BotEquipmentHelper.releaseMovementKeys(client);
-            BotEquipmentHelper.smoothLookAt(player, target.getX(), target.getEyeY() - 0.15, target.getZ(), 48.0f);
+            boolean isFleeingAnimal = target instanceof Animal && target.getDeltaMovement().horizontalDistanceSqr() > 0.008;
+            if (!isFleeingAnimal) {
+                BotEquipmentHelper.releaseMovementKeys(client);
+            } else {
+                // مطاردة مستمرة للحيوانات الهاربة دون التوقف لحظة الضربة
+                client.options.keyUp.setDown(distToTarget > 1.8);
+                client.options.keySprint.setDown(distToTarget > 2.2 && !BotNavigator.isEntityInWater(level, player));
+                player.setSprinting(distToTarget > 2.2 && !BotNavigator.isEntityInWater(level, player));
+            }
+
+            // النظر لجذع/قدمي Enderman لتجنب استثارة غيره من حوله
+            double aimY = isEnderman ? (target.getY() + 0.85) : (target.getEyeY() - 0.15);
+            BotEquipmentHelper.smoothLookAt(player, target.getX(), aimY, target.getZ(), 48.0f);
             BotNavigator.maintainWaterBuoyancy(client, player, level, target);
 
             float charge = player.getAttackStrengthScale(0.0f);
@@ -1048,10 +1205,37 @@ public class MobHuntController {
                 return;
             }
 
+            // ضربات حرجة ذكية (Smart Critical Hits): قفز محسوب والضرب أثناء الهبوط (+50% ضرر)
+            boolean inWater = BotNavigator.isEntityInWater(level, player);
+            boolean canTryCrit = config.isSmartCrits()
+                && !inWater
+                && !(target instanceof Creeper)
+                && !isFleeingAnimal
+                && player.getHealth() > 10.0f
+                && BotNavigator.isCeilingClear(level, player.blockPosition());
+            boolean isFallingCritWindow = !player.onGround() && player.getDeltaMovement().y < -0.04;
+
+            if (canTryCrit && player.onGround() && charge >= 0.72f && critJumpWaitTicks <= 0) {
+                BotCombatManager.releaseShield(client, player, gameMode);
+                client.options.keyJump.setDown(true);
+                critJumpWaitTicks = 12;
+                return;
+            }
+            if (canTryCrit && !player.onGround() && !isFallingCritWindow && critJumpWaitTicks > 3) {
+                // انتظار لحظة بدء الهبوط لتسجيل ضربة حرجة كاملة
+                client.options.keyJump.setDown(false);
+                return;
+            }
+
             if (charge >= reqCharge) {
                 BotCombatManager.releaseShield(client, player, gameMode);
+                // Sprint-Knockback عند أول ضربة لـ Creeper لإبعاده مسافة أمان
+                if (target instanceof Creeper && !inWater && distToTarget > 1.8) {
+                    player.setSprinting(true);
+                }
                 gameMode.attack(player, target);
                 player.swing(InteractionHand.MAIN_HAND);
+                critJumpWaitTicks = 0;
                 lastKillCenter = target.blockPosition();
                 lastAttackedTargetUUID = target.getUUID();
                 lastAttackedTargetPos = target.blockPosition();
@@ -1086,28 +1270,61 @@ public class MobHuntController {
             return;
         }
 
-        // 4. التحرك نحو الهدف عبر BotNavigator مع إغلاق بوابات الحظائر خلف البوت تلقائياً
+        // 4. التحرك نحو الهدف (مع مطاردة تنبؤية للحيوانات الهاربة ومناورة جانبية ضد الرماة)
+        Vec3 pursuitDest = target.position();
+        if (target instanceof Animal && target.getDeltaMovement().horizontalDistanceSqr() > 0.01) {
+            Vec3 lead = target.position().add(target.getDeltaMovement().x * 4.5, 0.0, target.getDeltaMovement().z * 4.5);
+            if (!BotNavigator.isHazardOrDropAhead(level, player, lead.x - player.getX(), lead.z - player.getZ())) {
+                pursuitDest = lead;
+            }
+        }
+
         BotNavigator.NavResult navRes = huntNavigator.navigateTo(
-            client, player, level, gameMode, target.position(), true, 1.55,
-            false, HUNT_ROTATION_SPEED, true, 4500,
+            client, player, level, gameMode, pursuitDest, true, 1.55,
+            false, HUNT_ROTATION_SPEED, !isEnderman, 4500,
             FarmPathfinder.PathOptions.COMBAT_FOLLOW, false, true, null
         );
-        if (navRes == BotNavigator.NavResult.BLOCKED_UNREACHABLE) {
-            RangedCombatHelper.RangedStatus fallbackRanged = rangedHelper.tickRangedAttack(
-                client, player, level, gameMode, target, null, incomingProj, true
-            );
-            if (fallbackRanged == RangedCombatHelper.RangedStatus.CHARGING
-                    || fallbackRanged == RangedCombatHelper.RangedStatus.FIRED) {
-                huntNavigator.clearPathOnly();
-                if (fallbackRanged == RangedCombatHelper.RangedStatus.FIRED) {
-                    lastAttackedTargetUUID = target.getUUID();
-                    lastAttackedTargetPos = target.blockPosition();
-                }
-                return;
+        if (isEnderman) {
+            BotEquipmentHelper.smoothLookAt(player, target.getX(), target.getY() + 0.85, target.getZ(), HUNT_ROTATION_SPEED);
+        } else if (navRes == BotNavigator.NavResult.MOVING
+                && isRangedHostileMob(target)
+                && distToTarget >= 4.0 && distToTarget <= 14.0
+                && player.hasLineOfSight(target)
+                && !BotNavigator.isEntityInWater(level, player)) {
+            // مناورة جانبية آمنة (Strafe) أثناء الاقتراب من الرماة لتفادي الأسهم والنار
+            rangedStrafeTicks++;
+            if (rangedStrafeTicks > 14) {
+                rangedStrafeRight = !rangedStrafeRight;
+                rangedStrafeTicks = 0;
             }
-            if (fallbackRanged == RangedCombatHelper.RangedStatus.YIELD_FOR_SHIELD) {
-                BotCombatManager.raiseShield(client, player, gameMode);
-                return;
+            double lookRad = Math.toRadians(player.getYRot());
+            double rightX = -Math.cos(lookRad);
+            double rightZ = -Math.sin(lookRad);
+            double sideX = rangedStrafeRight ? rightX : -rightX;
+            double sideZ = rangedStrafeRight ? rightZ : -rightZ;
+            if (!BotNavigator.isHazardOrDropAhead(level, player, sideX, sideZ)) {
+                client.options.keyRight.setDown(rangedStrafeRight);
+                client.options.keyLeft.setDown(!rangedStrafeRight);
+            }
+        }
+        if (navRes == BotNavigator.NavResult.BLOCKED_UNREACHABLE) {
+            if (!isEnderman) {
+                RangedCombatHelper.RangedStatus fallbackRanged = rangedHelper.tickRangedAttack(
+                    client, player, level, gameMode, target, null, incomingProj, true
+                );
+                if (fallbackRanged == RangedCombatHelper.RangedStatus.CHARGING
+                        || fallbackRanged == RangedCombatHelper.RangedStatus.FIRED) {
+                    huntNavigator.clearPathOnly();
+                    if (fallbackRanged == RangedCombatHelper.RangedStatus.FIRED) {
+                        lastAttackedTargetUUID = target.getUUID();
+                        lastAttackedTargetPos = target.blockPosition();
+                    }
+                    return;
+                }
+                if (fallbackRanged == RangedCombatHelper.RangedStatus.YIELD_FOR_SHIELD) {
+                    BotCombatManager.raiseShield(client, player, gameMode);
+                    return;
+                }
             }
             unreachableTargets.put(target.getUUID(), 45);
             if (target.getUUID().equals(lastAttackedTargetUUID)) {
@@ -1131,12 +1348,16 @@ public class MobHuntController {
         int axeScore = BotEquipmentHelper.getBestAxeScore(player, false);
 
         boolean friendNear = hasProtectedEntityNearSweep(level, player, primaryTarget);
+        boolean isFinisherHit = primaryTarget != null && primaryTarget.getHealth() <= 7.0f;
         boolean chooseSword = switch (config.getWeaponPreference()) {
             case SWORD -> swordScore > 0;
-            case AXE -> axeScore <= 0 && swordScore > 0;
+            case AXE -> (isFinisherHit && !friendNear && swordScore > 0) || (axeScore <= 0 && swordScore > 0);
             case AUTO_SMART -> {
                 if (friendNear && axeScore > 0) {
                     yield false;
+                }
+                if (isFinisherHit && swordScore > 0) {
+                    yield true;
                 }
                 yield swordScore > 0 && (swordScore >= axeScore);
             }
@@ -1178,6 +1399,7 @@ public class MobHuntController {
         if (!target.isAlive() || target.isRemoved() || target.isDeadOrDying() || target.getHealth() <= 0) {
             killCount++;
             lastKillCenter = target.blockPosition();
+            recordHuntHotspot(lastKillCenter);
             unreachableTargets.remove(target.getUUID());
             selfDefenseAttackers.remove(target.getUUID());
             if (lockedTargetUUID != null && lockedTargetUUID.equals(target.getUUID())) {
@@ -1189,6 +1411,12 @@ public class MobHuntController {
                 lastAttackedTargetPos = null;
             }
             rangedHelper.reset(client, player, gameMode);
+            if (!isInventoryFull(player) && comboKillsWithoutCollect < 3
+                    && hasNearbyComboTarget(player, level, HuntConfigManager.getInstance(), 7.5)) {
+                comboKillsWithoutCollect++;
+                return;
+            }
+            comboKillsWithoutCollect = 0;
             currentStage = HuntStage.COLLECT_DROPS;
             pendingDropWaitTicks = 30;
             dropStuckTicks = 0;
@@ -1454,6 +1682,19 @@ public class MobHuntController {
         BlockPos anchor = homePos != null ? homePos : player.blockPosition();
         int maxR = config.getPatrolRadius();
         int refY = player.blockPosition().getY();
+
+        // إعطاء أولوية ذكية لذاكرة النقاط الغنية (Hotspots) بالتناوب مع قطاعات الدورية
+        if (!huntHotspots.isEmpty() && (hotspotVisitCounter++ % 3 == 0)) {
+            int hsIdx = (hotspotVisitCounter / 3) % huntHotspots.size();
+            BlockPos hs = huntHotspots.get(hsIdx);
+            if (player.distanceToSqr(Vec3.atCenterOf(hs)) > 8.0 * 8.0) {
+                BlockPos hsSurface = findSafePatrolSurface(level, hs.getX(), hs.getY(), hs.getZ());
+                if (hsSurface != null) {
+                    return hsSurface;
+                }
+            }
+        }
+
         double[] ringFractions = {0.35, 0.68, 0.94};
 
         for (int attempt = 0; attempt < 24; attempt++) {
@@ -1587,6 +1828,9 @@ public class MobHuntController {
 
             if (!lootChestSession.isActive()) {
                 lootDepositKeptAmmoSlot = findKeptAmmoSlotInMenu(player, player.containerMenu);
+                lootDepositGoalBeforeCount = config.hasLootGoal()
+                    ? countItemByCanonicalId(player, config.getGoalItemId())
+                    : 0;
             }
             int keptAmmo = lootDepositKeptAmmoSlot;
 
@@ -1604,12 +1848,27 @@ public class MobHuntController {
                 return;
             }
 
+            if (config.hasLootGoal()) {
+                int goalAfter = countItemByCanonicalId(player, config.getGoalItemId());
+                if (lootDepositGoalBeforeCount > goalAfter) {
+                    goalDepositedCount += (lootDepositGoalBeforeCount - goalAfter);
+                }
+            }
+            lootDepositGoalBeforeCount = 0;
+
             lootDepositKeptAmmoSlot = -1;
             totalLootMovedInCycle += result.actualMovedItems();
+            sessionDepositedItems += result.actualMovedItems();
             markChestVisited(level, visitedDepositChests, targetDepositChestPos);
 
             if (result.actualMovedItems() > 0) {
                 sendChatMessage(client, "§a[Bot - Hunt] تم تفريغ §e" + result.actualMovedItems() + " §aحبة غنائم في الصندوق بنجاح!");
+            }
+
+            if (goalCompletedPendingDeposit) {
+                sendChatMessage(client, "§a[Bot - Hunt] اكتمل تفريغ غنائم الهدف بنجاح! إيقاف الصيد.");
+                stop(client);
+                return;
             }
 
             if (isInventoryFull(player)) {
@@ -1940,6 +2199,330 @@ public class MobHuntController {
             }
         }
         return null;
+    }
+
+    // =========================================================================
+    // 6. التكاثر والجز التلقائي للحظائر، الانسحاب التكتيكي، وذاكرة الصيد
+    // =========================================================================
+
+    private void recordHuntHotspot(BlockPos killPos) {
+        if (killPos == null || activeMode != HuntConfigManager.HuntMode.PATROL) return;
+        for (BlockPos existing : huntHotspots) {
+            if (existing.distSqr(killPos) <= 10.0 * 10.0) {
+                return;
+            }
+        }
+        huntHotspots.add(killPos.immutable());
+        if (huntHotspots.size() > 10) {
+            huntHotspots.remove(0);
+        }
+    }
+
+    private boolean hasNearbyComboTarget(LocalPlayer player, ClientLevel level, HuntConfigManager config, double radius) {
+        if (player == null || level == null || config == null) return false;
+        List<HuntZone> activeZones = config.getActiveZones();
+        Map<String, Map<EntityType<?>, Integer>> zoneCounts = activeMode == HuntConfigManager.HuntMode.ZONE
+            ? countAdultsPerZone(level, activeZones)
+            : Map.of();
+        AABB box = player.getBoundingBox().inflate(radius, 4.0, radius);
+        for (LivingEntity cand : level.getEntitiesOfClass(LivingEntity.class, box)) {
+            if (isValidHuntCandidate(player, cand, config, activeZones, zoneCounts, Math.max(radius, config.getPatrolRadius()))
+                    && player.distanceTo(cand) <= radius) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRangedHostileMob(LivingEntity entity) {
+        String id = MobTypeRegistry.getCanonicalMobId(entity);
+        if (id == null) return false;
+        return switch (id) {
+            case "minecraft:skeleton",
+                 "minecraft:stray",
+                 "minecraft:bogged",
+                 "minecraft:pillager",
+                 "minecraft:blaze",
+                 "minecraft:witch" -> true;
+            default -> false;
+        };
+    }
+
+    private static int countItemByCanonicalId(LocalPlayer player, String canonicalItemId) {
+        if (player == null || canonicalItemId == null || canonicalItemId.isBlank()) return 0;
+        Identifier id = Identifier.tryParse(canonicalItemId);
+        if (id == null || !BuiltInRegistries.ITEM.containsKey(id)) return 0;
+        Item targetItem = BuiltInRegistries.ITEM.getValue(id);
+        int total = 0;
+        Inventory inv = player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getItem(i);
+            if (!s.isEmpty() && s.is(targetItem)) {
+                total += s.getCount();
+            }
+        }
+        if (!player.getOffhandItem().isEmpty() && player.getOffhandItem().is(targetItem)) {
+            total += player.getOffhandItem().getCount();
+        }
+        return total;
+    }
+
+    private boolean shouldTriggerTacticalRetreat(LocalPlayer player) {
+        if (player == null) return false;
+        boolean hasFood = BotFoodManager.getInstance().hasEdibleAllowedFood(player);
+        if (player.getHealth() <= 6.0f && !hasFood) {
+            retreatReason = "صحة حرجة دون طعام متاح";
+            return true;
+        }
+        if (player.getHealth() <= 5.0f && !selfDefenseAttackers.isEmpty()) {
+            retreatReason = "صحة حرجة تحت الهجوم";
+            return true;
+        }
+        int swordScore = BotEquipmentHelper.getBestSwordScore(player, true);
+        int axeScore = BotEquipmentHelper.getBestAxeScore(player, false);
+        if (swordScore <= 0 && axeScore <= 0 && !BotEquipmentHelper.hasUsableRangedWeapon(player)) {
+            retreatReason = "لا يوجد أي سلاح صالح للاستمرار";
+            return true;
+        }
+        return false;
+    }
+
+    private void startTacticalRetreat(Minecraft client, LocalPlayer player, MultiPlayerGameMode gameMode) {
+        rangedHelper.reset(client, player, gameMode);
+        BotCombatManager.releaseShield(client, player, gameMode);
+        huntNavigator.reset(client);
+        currentStage = HuntStage.RETREAT;
+        retreatTicks = 0;
+        sendChatMessage(client, "§c[Bot - Hunt] تفعيل الانسحاب التكتيكي الآمن (" + (retreatReason != null ? retreatReason : "خطر") + ")! العودة إلى نقطة الأمان...");
+    }
+
+    private void handleRetreatStage(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            MultiPlayerGameMode gameMode,
+            HuntConfigManager config) {
+        retreatTicks++;
+        if (BotFoodManager.getInstance().hasEdibleAllowedFood(player) && player.getFoodData().needsFood()) {
+            handleHuntingEating(client, player, gameMode);
+        }
+
+        // إذا تعافى البوت وعاد لديه سلاح وأمان كافٍ يعود للصيد
+        boolean hasWeapon = BotEquipmentHelper.getBestSwordScore(player, true) > 0
+            || BotEquipmentHelper.getBestAxeScore(player, false) > 0
+            || BotEquipmentHelper.hasUsableRangedWeapon(player);
+        if (hasWeapon && player.getHealth() >= 14.0f && selfDefenseAttackers.isEmpty()) {
+            sendChatMessage(client, "§a[Bot - Hunt] تم استعادة الأمان والصحة؛ استئناف الصيد!");
+            retreatReason = null;
+            retreatTicks = 0;
+            currentStage = HuntStage.SEARCH_AND_HUNT;
+            return;
+        }
+
+        if (homePos != null && player.distanceToSqr(Vec3.atCenterOf(homePos)) > 3.0 * 3.0 && retreatTicks < 360) {
+            huntNavigator.navigateTo(
+                client, player, level, gameMode, Vec3.atCenterOf(homePos),
+                true, 2.0, isEating, HUNT_ROTATION_SPEED, true, 5000,
+                FarmPathfinder.PathOptions.COMBAT_FOLLOW, false, true, null
+            );
+            return;
+        }
+
+        // وصل إلى نقطة الأمان ولم يتعافَ أو نفدت موارده: توقف آمن
+        if (!hasWeapon || (!BotFoodManager.getInstance().hasEdibleAllowedFood(player) && player.getHealth() < 12.0f) || retreatTicks >= 360) {
+            sendChatMessage(client, "§c[Bot - Hunt] وصل البوت لنقطة الأمان وأوقف الصيد حفاظاً على حياته (" + (retreatReason != null ? retreatReason : "حماية ذاتية") + ").");
+            stop(client);
+            return;
+        }
+
+        BotEquipmentHelper.releaseMovementKeys(client);
+        BotNavigator.maintainWaterBuoyancy(client, player, level, null);
+    }
+
+    private boolean hasPendingBreedOrShearTask(LocalPlayer player, ClientLevel level, HuntConfigManager config) {
+        if (config.isAutoShear() && findItemSlotInInventory(player, Items.SHEARS) != -1
+                && findShearableSheepInZones(player, level, config.getActiveZones()) != null) {
+            return true;
+        }
+        if (config.isAutoBreed() && findBreedableAnimalInZones(player, level, config.getActiveZones()) != null) {
+            return true;
+        }
+        return false;
+    }
+
+    private void handleBreedAndShearStage(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            MultiPlayerGameMode gameMode,
+            HuntConfigManager config) {
+        if (!selfDefenseAttackers.isEmpty() || activeMode != HuntConfigManager.HuntMode.ZONE) {
+            currentStage = HuntStage.SEARCH_AND_HUNT;
+            return;
+        }
+        breedStageTicks++;
+        if (breedStageTicks > 260) {
+            currentStage = HuntStage.SEARCH_AND_HUNT;
+            return;
+        }
+
+        List<HuntZone> activeZones = config.getActiveZones();
+
+        // 1. أولوية للجزّ التلقائي لـ Sheep عند توفر Shears
+        if (config.isAutoShear()) {
+            if (findItemSlotInInventory(player, Items.SHEARS) != -1) {
+                LivingEntity sheep = findShearableSheepInZones(player, level, activeZones);
+                if (sheep != null) {
+                    interactAnimalInZone(client, player, level, gameMode, sheep, Items.SHEARS, true);
+                    return;
+                }
+            }
+        }
+
+        // 2. التكاثر التلقائي للأزواج البالغة داخل الحظائر عند توفر العلف المناسب
+        if (config.isAutoBreed()) {
+            Animal animal = findBreedableAnimalInZones(player, level, activeZones);
+            if (animal != null) {
+                Item foodItem = findBreedFoodItemForAnimal(player, animal);
+                if (foodItem != null) {
+                    interactAnimalInZone(client, player, level, gameMode, animal, foodItem, false);
+                    return;
+                }
+            }
+        }
+
+        // انتهت مهام التكاثر والجز: اجمع أي صوف ساقط أو عد للبحث
+        ItemEntity woolDrop = findNearestDrop(player, level, config);
+        if (woolDrop != null) {
+            lockedDrop = woolDrop;
+            currentStage = HuntStage.COLLECT_DROPS;
+            pendingDropWaitTicks = 10;
+            return;
+        }
+        currentStage = HuntStage.SEARCH_AND_HUNT;
+    }
+
+    private void interactAnimalInZone(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            MultiPlayerGameMode gameMode,
+            LivingEntity target,
+            Item requiredItem,
+            boolean isShear) {
+        double dist = player.distanceTo(target);
+        if (dist > 3.1) {
+            huntNavigator.navigateTo(
+                client, player, level, gameMode, target.position(),
+                false, 2.2, false, HUNT_ROTATION_SPEED, true, 3000,
+                FarmPathfinder.PathOptions.COMBAT_FOLLOW, false, true, null
+            );
+            return;
+        }
+
+        huntNavigator.clearPathOnly();
+        BotEquipmentHelper.releaseMovementKeys(client);
+        BotEquipmentHelper.smoothLookAt(player, target.getX(), target.getEyeY() - 0.2, target.getZ(), 45.0f);
+        if (breedInteractCooldown > 0) {
+            return;
+        }
+
+        if (!BotEquipmentHelper.ensureBestInMainHand(player, gameMode, stack -> !stack.isEmpty() && stack.is(requiredItem) ? 1 : 0, 1, 7)) {
+            currentStage = HuntStage.SEARCH_AND_HUNT;
+            return;
+        }
+        gameMode.interact(player, target, new EntityHitResult(target), InteractionHand.MAIN_HAND);
+        player.swing(InteractionHand.MAIN_HAND);
+        breedInteractCooldown = 10;
+        breedStageTicks = 0;
+
+        if (isShear) {
+            recentlyShearedSheep.put(target.getUUID(), 1200);
+            shearCount++;
+        } else {
+            recentlyBredAnimals.put(target.getUUID(), 6000);
+            breedCount++;
+        }
+    }
+
+    private LivingEntity findShearableSheepInZones(LocalPlayer player, ClientLevel level, List<HuntZone> activeZones) {
+        if (activeZones == null || activeZones.isEmpty()) return null;
+        LivingEntity best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (HuntZone zone : activeZones) {
+            AABB box = new AABB(
+                zone.getMinPos().getX(), zone.getMinPos().getY(), zone.getMinPos().getZ(),
+                zone.getMaxPos().getX() + 1.0, zone.getMaxPos().getY() + 1.0, zone.getMaxPos().getZ() + 1.0
+            );
+            for (LivingEntity e : level.getEntitiesOfClass(LivingEntity.class, box)) {
+                if (!"minecraft:sheep".equals(MobTypeRegistry.getCanonicalMobId(e)) || !e.isAlive() || e.isRemoved() || e.isBaby()) continue;
+                if (recentlyShearedSheep.containsKey(e.getUUID())) continue;
+                if (!zone.contains(e.blockPosition())) continue;
+                double d = player.distanceToSqr(e);
+                if (d < bestDistSq) {
+                    bestDistSq = d;
+                    best = e;
+                }
+            }
+        }
+        return best;
+    }
+
+    private Animal findBreedableAnimalInZones(LocalPlayer player, ClientLevel level, List<HuntZone> activeZones) {
+        if (activeZones == null || activeZones.isEmpty()) return null;
+        Animal best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (HuntZone zone : activeZones) {
+            AABB box = new AABB(
+                zone.getMinPos().getX(), zone.getMinPos().getY(), zone.getMinPos().getZ(),
+                zone.getMaxPos().getX() + 1.0, zone.getMaxPos().getY() + 1.0, zone.getMaxPos().getZ() + 1.0
+            );
+            for (Animal animal : level.getEntitiesOfClass(Animal.class, box)) {
+                if (!animal.isAlive() || animal.isRemoved() || animal.isBaby() || animal.isInLove()) continue;
+                if (recentlyBredAnimals.containsKey(animal.getUUID())) continue;
+                if (!zone.contains(animal.blockPosition())) continue;
+                if (findBreedFoodItemForAnimal(player, animal) == null) continue;
+                double d = player.distanceToSqr(animal);
+                if (d < bestDistSq) {
+                    bestDistSq = d;
+                    best = animal;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static Item findBreedFoodItemForAnimal(LocalPlayer player, Animal animal) {
+        if (player == null || animal == null) return null;
+        String id = MobTypeRegistry.getCanonicalMobId(animal);
+        if (id == null) return null;
+        if ("minecraft:cow".equals(id) || "minecraft:mooshroom".equals(id) || "minecraft:sheep".equals(id)) {
+            return findItemSlotInInventory(player, Items.WHEAT) != -1 ? Items.WHEAT : null;
+        }
+        if ("minecraft:pig".equals(id)) {
+            if (findItemSlotInInventory(player, Items.CARROT) != -1) return Items.CARROT;
+            if (findItemSlotInInventory(player, Items.POTATO) != -1) return Items.POTATO;
+            return findItemSlotInInventory(player, Items.BEETROOT) != -1 ? Items.BEETROOT : null;
+        }
+        if ("minecraft:chicken".equals(id)) {
+            if (findItemSlotInInventory(player, Items.WHEAT_SEEDS) != -1) return Items.WHEAT_SEEDS;
+            if (findItemSlotInInventory(player, Items.BEETROOT_SEEDS) != -1) return Items.BEETROOT_SEEDS;
+            if (findItemSlotInInventory(player, Items.MELON_SEEDS) != -1) return Items.MELON_SEEDS;
+            return findItemSlotInInventory(player, Items.PUMPKIN_SEEDS) != -1 ? Items.PUMPKIN_SEEDS : null;
+        }
+        return null;
+    }
+
+    private static int findItemSlotInInventory(LocalPlayer player, Item item) {
+        if (player == null || item == null) return -1;
+        Inventory inv = player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getItem(i);
+            if (!s.isEmpty() && s.is(item)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private void sendChatMessage(Minecraft client, String msg) {

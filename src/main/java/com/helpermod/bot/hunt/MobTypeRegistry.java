@@ -8,8 +8,10 @@ import net.minecraft.world.entity.MobCategory;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Shared registry & resolver for entity/mob IDs via BuiltInRegistries.ENTITY_TYPE.
@@ -52,6 +54,80 @@ public final class MobTypeRegistry {
         "minecraft:hoglin",
         "minecraft:piglin"
     );
+
+    private static final Map<String, List<String>> LOOT_TO_MOBS = buildLootToMobMap();
+
+    private static Map<String, List<String>> buildLootToMobMap() {
+        Map<String, List<String>> map = new LinkedHashMap<>();
+        map.put("minecraft:leather", List.of("minecraft:cow", "minecraft:mooshroom"));
+        map.put("minecraft:beef", List.of("minecraft:cow", "minecraft:mooshroom"));
+        map.put("minecraft:cooked_beef", List.of("minecraft:cow", "minecraft:mooshroom"));
+        map.put("minecraft:porkchop", List.of("minecraft:pig", "minecraft:hoglin"));
+        map.put("minecraft:cooked_porkchop", List.of("minecraft:pig", "minecraft:hoglin"));
+        map.put("minecraft:mutton", List.of("minecraft:sheep"));
+        map.put("minecraft:cooked_mutton", List.of("minecraft:sheep"));
+        map.put("minecraft:white_wool", List.of("minecraft:sheep"));
+        map.put("minecraft:chicken", List.of("minecraft:chicken"));
+        map.put("minecraft:cooked_chicken", List.of("minecraft:chicken"));
+        map.put("minecraft:feather", List.of("minecraft:chicken"));
+        map.put("minecraft:rabbit", List.of("minecraft:rabbit"));
+        map.put("minecraft:rabbit_hide", List.of("minecraft:rabbit"));
+        map.put("minecraft:rabbit_foot", List.of("minecraft:rabbit"));
+        map.put("minecraft:ender_pearl", List.of("minecraft:enderman"));
+        map.put("minecraft:gunpowder", List.of("minecraft:creeper", "minecraft:ghast", "minecraft:witch"));
+        map.put("minecraft:bone", List.of("minecraft:skeleton", "minecraft:stray", "minecraft:bogged"));
+        map.put("minecraft:arrow", List.of("minecraft:skeleton", "minecraft:stray", "minecraft:bogged"));
+        map.put("minecraft:string", List.of("minecraft:spider", "minecraft:cave_spider"));
+        map.put("minecraft:spider_eye", List.of("minecraft:spider", "minecraft:cave_spider"));
+        map.put("minecraft:rotten_flesh", List.of("minecraft:zombie", "minecraft:husk", "minecraft:drowned"));
+        map.put("minecraft:blaze_rod", List.of("minecraft:blaze"));
+        map.put("minecraft:slime_ball", List.of("minecraft:slime"));
+        map.put("minecraft:magma_cream", List.of("minecraft:magma_cube"));
+        map.put("minecraft:phantom_membrane", List.of("minecraft:phantom"));
+        map.put("minecraft:ghast_tear", List.of("minecraft:ghast"));
+        map.put("minecraft:wither_skeleton_skull", List.of("minecraft:wither_skeleton"));
+        map.put("minecraft:ink_sac", List.of("minecraft:squid"));
+        map.put("minecraft:glow_ink_sac", List.of("minecraft:glow_squid"));
+        map.put("minecraft:prismarine_shard", List.of("minecraft:guardian"));
+        map.put("minecraft:prismarine_crystals", List.of("minecraft:guardian"));
+        map.put("minecraft:shulker_shell", List.of("minecraft:shulker"));
+        map.put("minecraft:emerald", List.of("minecraft:vindicator", "minecraft:evoker"));
+        map.put("minecraft:gold_nugget", List.of("minecraft:zombified_piglin"));
+        return Collections.unmodifiableMap(map);
+    }
+
+    public static String normalizeLootItemId(String rawInput) {
+        if (rawInput == null || rawInput.isBlank()) return null;
+        String trimmed = rawInput.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.equals("wool")) {
+            trimmed = "minecraft:white_wool";
+        }
+        String withNamespace = trimmed.contains(":") ? trimmed : "minecraft:" + trimmed;
+        Identifier id = Identifier.tryParse(withNamespace);
+        if (id == null || !BuiltInRegistries.ITEM.containsKey(id)) {
+            return null;
+        }
+        return id.toString();
+    }
+
+    public static List<String> resolveMobsForLootItem(String canonicalItemId) {
+        if (canonicalItemId == null || canonicalItemId.isBlank()) {
+            return Collections.emptyList();
+        }
+        List<String> mapped = LOOT_TO_MOBS.get(canonicalItemId.toLowerCase(Locale.ROOT));
+        if (mapped == null) {
+            return Collections.emptyList();
+        }
+        return filterRegistered(mapped);
+    }
+
+    public static List<String> getLootGoalSuggestions() {
+        List<String> list = new ArrayList<>();
+        for (String key : LOOT_TO_MOBS.keySet()) {
+            list.add(key.startsWith("minecraft:") ? key.substring("minecraft:".length()) : key);
+        }
+        return list;
+    }
 
     private MobTypeRegistry() {}
 

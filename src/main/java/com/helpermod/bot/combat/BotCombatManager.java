@@ -225,9 +225,10 @@ public class BotCombatManager {
             }
         }
 
-        // 2. القتال بعيد المدى (Bow / Crossbow) قبل الدخول في مدى الاشتباك القريب
+        // 2. القتال بعيد المدى (Bow / Crossbow) قبل الدخول في مدى الاشتباك القريب (يُمنع ضد Enderman لأنه يتفادى الأسهم)
+        boolean isEnderman = com.helpermod.bot.boss.EndermanCombatHelper.isEnderman(enemy);
         boolean inMeleeReach = eyeDistToEnemy <= 2.95 && distToEnemy <= 3.6;
-        if (!inMeleeReach) {
+        if (!inMeleeReach && !isEnderman) {
             RangedCombatHelper.RangedStatus rangedStatus = rangedHelper.tickRangedAttack(
                 client,
                 player,
@@ -267,8 +268,11 @@ public class BotCombatManager {
         checkShieldDisabledAndSwap(client, player, gameMode);
 
         // 4. فحص مدى الهجوم الحقيقي من العين لصندوق تصادم العدو
+        double enemyAimY = isEnderman
+            ? com.helpermod.bot.boss.EndermanCombatHelper.getSafeAimY(enemy)
+            : (enemy.getEyeY() - 0.15);
         if (inMeleeReach) {
-            smoothLookAt(player, enemy.getX(), enemy.getEyeY() - 0.15, enemy.getZ(), 50.0f);
+            smoothLookAt(player, enemy.getX(), enemyAimY, enemy.getZ(), 50.0f);
             float charge = player.getAttackStrengthScale(0.0f);
             boolean isFullyCharged = (weaponMode == WeaponMode.SWORD) ? (charge >= 0.85f) : (charge >= 0.90f);
 
@@ -284,7 +288,7 @@ public class BotCombatManager {
                     isJumpingForAxeCrit = false;
                     axeCritTicks = 0;
 
-                    smoothLookAt(player, enemy.getX(), enemy.getEyeY() - 0.15, enemy.getZ(), 50.0f);
+                    smoothLookAt(player, enemy.getX(), enemyAimY, enemy.getZ(), 50.0f);
                     gameMode.attack(player, enemy);
                     player.swing(InteractionHand.MAIN_HAND);
 
@@ -294,7 +298,7 @@ public class BotCombatManager {
                 // ب) القتال بالفأس (AXE) أو ضربة ساقطة تفادياً للضربة الواسعة عند قرب الحلفاء/المحظورين:
                 else {
                     if (BotNavigator.isEntityInWater(level, player) || player.onClimbable()) {
-                        smoothLookAt(player, enemy.getX(), enemy.getEyeY() - 0.15, enemy.getZ(), 50.0f);
+                        smoothLookAt(player, enemy.getX(), enemyAimY, enemy.getZ(), 50.0f);
                         gameMode.attack(player, enemy);
                         player.swing(InteractionHand.MAIN_HAND);
                         checkEnemyDefeated(enemy);
@@ -313,7 +317,7 @@ public class BotCombatManager {
                         boolean jumpTimeout = axeCritTicks > 7;
 
                         if (isFalling || jumpTimeout) {
-                            smoothLookAt(player, enemy.getX(), enemy.getEyeY() - 0.15, enemy.getZ(), 50.0f);
+                            smoothLookAt(player, enemy.getX(), enemyAimY, enemy.getZ(), 50.0f);
                             gameMode.attack(player, enemy);
                             player.swing(InteractionHand.MAIN_HAND);
                             checkEnemyDefeated(enemy);

@@ -2947,7 +2947,6 @@ public class FarmBotController {
 
         Set<FarmCrop> targetOutputCrops = EnumSet.noneOf(FarmCrop.class);
         Set<FarmCrop> targetSeedCrops = EnumSet.noneOf(FarmCrop.class);
-        boolean actsAsCropChest = false;
         boolean actsAsSeedChest = false;
         boolean allowUnmappedOutputs = false;
         boolean allowUnmappedSeeds = false;
@@ -2965,7 +2964,6 @@ public class FarmBotController {
                 boolean chestInSeedList = FarmAreaManager.containsStorageContainer(level, area.getSeedChests(), chestPos);
 
                 if (chestInCropList) {
-                    actsAsCropChest = true;
                     targetOutputCrops.addAll(areaCrops);
                     if (!hasDedicatedSeedChests) {
                         for (FarmCrop c : areaCrops) {
