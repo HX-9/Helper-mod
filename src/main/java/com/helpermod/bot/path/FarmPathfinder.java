@@ -96,7 +96,7 @@ public class FarmPathfinder {
         boolean isNightTime = level.isThundering() || (level.getSkyDarken() >= 4);
 
         double startDist = distance(start, goal);
-        double heuristicWeight = startDist > 22.0 ? 1.55 : 1.0;
+        double heuristicWeight = startDist > 14.0 ? 1.45 : 1.0;
 
         PathNode startNode = new PathNode(start, null, 0, startDist, heuristicWeight);
         openSet.add(startNode);
@@ -180,7 +180,7 @@ public class FarmPathfinder {
             }
         }
 
-        if (bestNode != startNode && (opts.returnPartialOnBlocked() || (startDist > 22.0 && bestNode.hCost < startNode.hCost - 1.5))) {
+        if (bestNode != startNode && (opts.returnPartialOnBlocked() || (startDist > 12.0 && bestNode.hCost < startNode.hCost - 1.5))) {
             return new PathResult(reconstructPath(bestNode), false, true);
         }
 
@@ -221,14 +221,14 @@ public class FarmPathfinder {
     private static double computeStepCost(ClientLevel level, BlockPos candidate, double baseCost, boolean isNightTime, boolean avoidCactusAdjacent) {
         double stepCost = baseCost;
 
-        // السير والسباحة أو الغوص: تفضيل الجسور واليابسة أولاً، ثم السطح، ثم الغوص عند الحاجة دون مبالغة تمنع عبور الأنهار
+        // تفضيل الجسور واليابسة بقوة، ثم السباحة على السطح، وتجنب الغوص تحت الماء إلا عند الضرورة القصوى
         boolean feetWater = isWater(level, candidate);
         boolean headWater = isWater(level, candidate.above());
         boolean belowWater = isWater(level, candidate.below());
         if (headWater) {
-            stepCost += 7.0;
+            stepCost += 24.0;
         } else if (feetWater || belowWater) {
-            stepCost += 4.5;
+            stepCost += 6.0;
         }
         if (isWaterColumnHazardous(level, candidate)) {
             stepCost += 50.0;

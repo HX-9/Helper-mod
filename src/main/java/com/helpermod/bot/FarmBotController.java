@@ -72,11 +72,14 @@ public class FarmBotController {
     // المزارع المعلقة مؤقتاً لامتلاء صندوقها وعدم توفر أداة سماد
     private final Set<String> fullChestPausedFarms = new HashSet<>();
 
-    // تأخير إغلاق الحاويات لمنع desync في السيرفرات
-    private int depositCloseDelay = 0;
-    private int withdrawCloseDelay = 0;
-    private int lastDepositedCount = 0;
-    private int lastWithdrawnCount = 0;
+    // إدارة الجلسات الآمنة للصناديق وفصل منطق معدات الزراعة والانتقال بين الأنشطة
+    private final BotContainerHelper.ChestTransferSession chestSession = new BotContainerHelper.ChestTransferSession();
+    private final FarmGearManager farmGearManager = new FarmGearManager();
+    private Set<Integer> activeDepositReservedSlots = Collections.emptySet();
+    private int depositCycleActualMovedItems = 0;
+    private int depositRetryCooldownTicks = 0;
+    private int fertilizerRetryCooldownTicks = 0;
+    private int chestAimTicks = 0;
 
     public boolean isEvadingThreat() {
         return isEvadingThreat;
@@ -114,7 +117,9 @@ public class FarmBotController {
         SLEEP("6. النوم في السرير"),
         DEPOSIT("7. تفريغ المحصول في الصندوق"),
         COMPOST("8. تحويل الفائض لسماد"),
-        DEPOSIT_FERTILIZER("9. تفريغ السماد في صندوق السماد");
+        DEPOSIT_FERTILIZER("9. تفريغ السماد في صندوق السماد"),
+        STORE_FARM_GEAR("10. إيداع الحبوب ومعدات الزراعة قبل المغادرة"),
+        FETCH_FARM_GEAR("11. جلب معدات الزراعة من صندوق السماد");
 
         private final String arabicName;
 
@@ -199,6 +204,87 @@ public class FarmBotController {
         return currentStage;
     }
 
+    public boolean isStoringFarmGear() {
+        return running && currentStage == FarmStage.STORE_FARM_GEAR;
+    }
+
+    public boolean isFetchingFarmGear() {
+        return running && currentStage == FarmStage.FETCH_FARM_GEAR;
+    }
+
+    public FarmGearManager.PendingActivity getPendingLeaveActivity() {
+        return isStoringFarmGear() ? farmGearManager.getPendingActivity() : null;
+    }
+
+    private static boolean isContainerInteractionStage(FarmStage stage) {
+        return stage == FarmStage.WITHDRAW
+            || stage == FarmStage.DEPOSIT
+            || stage == FarmStage.DEPOSIT_FERTILIZER
+            || stage == FarmStage.STORE_FARM_GEAR
+            || stage == FarmStage.FETCH_FARM_GEAR;
+    }
+
+    /**
+     * طلب مغادرة وضع الزراعة بصورة منظمة: يودع البوت أولاً جميع حبوبه ومحاصيله في صناديق الحبوب،
+     * ومعداته الزراعية (الفأس والسماد) في صندوق السماد، ثم ينفّذ النشاط المطلوب تلقائياً.
+     *
+     * @return true إذا كان البوت يزرع وتم التعامل مع الطلب (سواء ببدء الإيداع أو التنفيذ الفوري).
+     */
+    public boolean requestLeaveForActivity(Minecraft client, FarmGearManager.PendingActivity nextActivity) {
+        if (!running) {
+            return false;
+        }
+        FarmGearManager.PendingActivity resolved = nextActivity != null
+            ? nextActivity
+            : FarmGearManager.PendingActivity.STOP_ONLY;
+
+        if (currentStage == FarmStage.STORE_FARM_GEAR) {
+            if (resolved.type() == FarmGearManager.PendingActivityType.NONE) {
+                stop(client);
+                return true;
+            }
+            farmGearManager.updatePendingActivity(resolved);
+            BotGlobalManager.getInstance().clearUserControlPause();
+            sendChatMessage(client, "§e[Bot] تم تحديث وجهة الانتقال بعد إيداع معدات الزراعة إلى: §b" + resolved.getArabicSummary() + "§e.");
+            return true;
+        }
+
+        if (client != null && client.player != null && BotContainerHelper.hasOpenContainer(client.player)) {
+            BotGlobalManager.getInstance().notifyBotContainerInteraction();
+            client.player.closeContainer();
+        }
+
+        if (isEating && client != null && client.options != null) {
+            client.options.keyUse.setDown(false);
+        }
+        isEating = false;
+        eatingTicks = 0;
+        lastFoodLevel = -1;
+        doingFinalVerification = false;
+        finalVerificationTicks = 0;
+        resetChestWorkflowState(false);
+        resetNavPath();
+        if (isDriving) {
+            releaseControls(client);
+            isDriving = false;
+        }
+        cooldownTicks = 0;
+        BotGlobalManager.getInstance().clearUserControlPause();
+
+        if (farmGearManager.beginStoreFarmGear(client, resolved)) {
+            currentStage = FarmStage.STORE_FARM_GEAR;
+            return true;
+        }
+
+        stopInternal(client, false);
+        farmGearManager.launchPendingActivityAfterFarmStop(client, resolved);
+        return true;
+    }
+
+    public void stopImmediate(Minecraft client) {
+        stop(client);
+    }
+
     public String getCurrentAreaName() {
         List<FarmArea> areas = FarmAreaManager.getInstance().getActiveAreas();
         if (areas.isEmpty() || currentAreaIndex >= areas.size()) {
@@ -221,6 +307,23 @@ public class FarmBotController {
 
     public void start(Minecraft client) {
         if (running) {
+            if (currentStage == FarmStage.STORE_FARM_GEAR) {
+                farmGearManager.reset();
+                resetChestWorkflowState(false);
+                cooldownTicks = 0;
+                if (client != null && client.player != null && farmGearManager.beginFetchFarmGear(client)) {
+                    currentStage = FarmStage.FETCH_FARM_GEAR;
+                } else {
+                    currentStage = FarmStage.HARVEST;
+                    if (client != null && client.player != null && client.gameMode != null
+                            && !BotEquipmentHelper.isCriticalHealthForTotem(client.player)) {
+                        FightBotController.getInstance().ensureHoeInOffhand(client, client.player, client.gameMode);
+                    }
+                    sendChatMessage(client, "§a[Bot] تم إلغاء مغادرة الزراعة واستئناف العمل في المزارع!");
+                }
+                BotGlobalManager.getInstance().clearUserControlPause();
+                return;
+            }
             sendChatMessage(client, "§e[Bot] المساعد الآلي يعمل بالفعل!");
             return;
         }
@@ -243,9 +346,12 @@ public class FarmBotController {
         if (MobHuntController.getInstance().isHunting()) {
             MobHuntController.getInstance().stop(client);
         }
+        farmGearManager.reset();
         resetChestWorkflowState(true);
         isDriving = false;
         cooldownTicks = 0;
+        depositRetryCooldownTicks = 0;
+        fertilizerRetryCooldownTicks = 0;
         sleepDoorCooldown = 0;
         currentAreaIndex = 0;
         currentStage = FarmStage.HARVEST;
@@ -272,10 +378,6 @@ public class FarmBotController {
         doingFinalVerification = false;
         finalVerificationTicks = 0;
         FightBotController.getInstance().resetFarmCombat(client);
-        // وضع الفأس الزراعي في اليد اليسرى فور تشغيل البوت (إلا إذا كان التوتم مطلوباً لحالة صحية حرجة)
-        if (client.player != null && client.gameMode != null && !BotEquipmentHelper.isCriticalHealthForTotem(client.player)) {
-            FightBotController.getInstance().ensureHoeInOffhand(client, client.player, client.gameMode);
-        }
         BotGlobalManager.getInstance().clearUserControlPause();
 
         // فحص هل الوقت ليل عند بدء/العودة لوضع الزراعة للتفكير بالنوم فوراً (في الأبعاد التي تدعم الأسرة فقط)
@@ -287,6 +389,14 @@ public class FarmBotController {
                 sendChatMessage(client, "§e[Bot] تم تفعيل وضع الزراعة في وقت الليل! يتوجه البوت فوراً للسرير للنوم حتى تطلع الشمس...");
                 return;
             }
+        }
+
+        // استرجاع الفأس الزراعي من صندوق السماد إن لم يكن موجوداً لدى البوت، وإلا تجهيزه في اليد اليسرى فوراً
+        if (client.player != null && farmGearManager.shouldFetchFarmGearOnStart(client.player)
+                && farmGearManager.beginFetchFarmGear(client)) {
+            currentStage = FarmStage.FETCH_FARM_GEAR;
+        } else if (client.player != null && client.gameMode != null && !BotEquipmentHelper.isCriticalHealthForTotem(client.player)) {
+            FightBotController.getInstance().ensureHoeInOffhand(client, client.player, client.gameMode);
         }
 
         sendChatMessage(client, "§a[Bot] تم تشغيل المساعد الآلي للزراعة! بدء دورة العمل المنظمة بالمزارع...");
@@ -316,13 +426,21 @@ public class FarmBotController {
         evadeTicks = 0;
         noThreatTicks = 0;
         trackedGoalPos = null;
+        chestSession.reset();
+        farmGearManager.pauseForUserControl();
         farmNavigator.reset(client);
         FightBotController.getInstance().pauseForUserControl(client);
     }
 
     public void stop(Minecraft client) {
+        stopInternal(client, true);
+    }
+
+    private void stopInternal(Minecraft client, boolean announceStop) {
         if (!running) {
-            sendChatMessage(client, "§e[Bot] المساعد الآلي متوقف بالفعل!");
+            if (announceStop) {
+                sendChatMessage(client, "§e[Bot] المساعد الآلي متوقف بالفعل!");
+            }
             return;
         }
         running = false;
@@ -342,6 +460,7 @@ public class FarmBotController {
         hungryAlertCooldown = 0;
         nightTicks = 0;
         bedAlertSent = false;
+        farmGearManager.reset();
         resetChestWorkflowState(true);
         isEvadingThreat = false;
         isRetreatingInFarm = false;
@@ -364,7 +483,9 @@ public class FarmBotController {
             releaseControls(client);
             isDriving = false;
         }
-        sendChatMessage(client, "§c[Bot] تم إيقاف المساعد الآلي وإنهاء التحكم باللاعب بالكامل. (الحالة: متوقف)");
+        if (announceStop) {
+            sendChatMessage(client, "§c[Bot] تم إيقاف المساعد الآلي وإنهاء التحكم باللاعب بالكامل. (الحالة: متوقف)");
+        }
     }
 
     private void resetChestWorkflowState(boolean clearPausedFarms) {
@@ -372,9 +493,12 @@ public class FarmBotController {
         targetDepositChestPos = null;
         targetDepositRole = FarmArea.ChestRole.CROP;
         depositTimeoutTicks = 0;
-        depositCloseDelay = 0;
         visitedDepositChests.clear();
         activeDepositPlan = null;
+        activeDepositReservedSlots = Collections.emptySet();
+        depositCycleActualMovedItems = 0;
+        chestSession.reset();
+        chestAimTicks = 0;
         attemptedOutputChestsCrops.clear();
         attemptedSeedChestsCrops.clear();
         fullOutputChestCrops.clear();
@@ -384,7 +508,6 @@ public class FarmBotController {
         targetWithdrawChestPos = null;
         visitedWithdrawChests.clear();
         withdrawTimeoutTicks = 0;
-        withdrawCloseDelay = 0;
         areasOutOfSeeds.clear();
         targetComposterPos = null;
         compostTimeoutTicks = 0;
@@ -393,6 +516,8 @@ public class FarmBotController {
         fertilizerTimeoutTicks = 0;
         if (clearPausedFarms) {
             fullChestPausedFarms.clear();
+            depositRetryCooldownTicks = 0;
+            fertilizerRetryCooldownTicks = 0;
         }
     }
 
@@ -431,6 +556,7 @@ public class FarmBotController {
         targetStuckTicks = 0;
         lastPlayerPos = null;
         physicalStuckTicks = 0;
+        farmGearManager.reset();
         resetChestWorkflowState(true);
         currentAreaIndex = 0;
         currentStage = FarmStage.HARVEST;
@@ -510,10 +636,16 @@ public class FarmBotController {
         if (sleepDoorCooldown > 0) {
             sleepDoorCooldown--;
         }
+        if (depositRetryCooldownTicks > 0) {
+            depositRetryCooldownTicks--;
+        }
+        if (fertilizerRetryCooldownTicks > 0) {
+            fertilizerRetryCooldownTicks--;
+        }
 
-        // حراسة التنفس الطارئة في الماء (الطفو أو الهروب من السقف قبل الغرق مع السماح بالغوص الحر)
+        // حراسة التنفس الطارئة في الماء (الطفو أو الهروب من السقف قبل الغرق)
         if (!player.isSleeping() || BotNavigator.isEyesInWater(level, player)) {
-            if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.35) {
+            if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.60) {
                 player.stopSleepInBed(true, true);
             }
             if (!player.isSleeping() && farmNavigator.handleUrgentWaterBreathing(client, player, level, gameMode)) {
@@ -566,13 +698,16 @@ public class FarmBotController {
         }
 
         // التأكد دائماً من وجود الفأس الزراعي في اليد اليسرى (Offhand) طالما لا يوجد خطر قتالي ولا أزمة توتم
-        if (!fightCtrl.isDefending() && !fightCtrl.isInFarmCombat() && !isEvadingThreat
+        // ولا يكون البوت في مرحلة إيداع معدات الزراعة أو داخل شاشة صندوق مفتوحة
+        boolean hasOpenContainer = BotContainerHelper.hasOpenContainer(player);
+        if (currentStage != FarmStage.STORE_FARM_GEAR
+                && !hasOpenContainer
+                && !fightCtrl.isDefending() && !fightCtrl.isInFarmCombat() && !isEvadingThreat
                 && !BotEquipmentHelper.isCriticalHealthForTotem(player)) {
             fightCtrl.ensureHoeInOffhand(client, player, gameMode);
         }
 
         // إكمال دورة إغلاق الباب الجارية عبر الملاحة الموحدة قبل مواصلة الزراعة أو التفاعل
-        boolean hasOpenContainer = player.containerMenu != null && player.containerMenu != player.inventoryMenu;
         if (!player.isSleeping() && !hasOpenContainer && farmNavigator.isBusyClosingDoor()) {
             BlockPos fallbackGoal = trackedGoalPos != null ? trackedGoalPos : player.blockPosition();
             farmNavigator.navigateTo(
@@ -594,6 +729,11 @@ public class FarmBotController {
             );
             isDriving = true;
             return;
+        }
+
+        // إذا انفتح الصندوق فعلياً أثناء مرحلة تعامل مع الصناديق، نتجاوز مهلة انتظار الفتح لنبدأ المزامنة المنظمة (WAIT_SYNC) فوراً
+        if (hasOpenContainer && isContainerInteractionStage(currentStage)) {
+            cooldownTicks = 0;
         }
 
         if (cooldownTicks > 0) {
@@ -628,7 +768,11 @@ public class FarmBotController {
                 if (canSleepInDimension) {
                     sendChatMessage(client, "§a[Bot] صباح الخير! أشرقت الشمس واستيقظ البوت، يستأنف الآن دورة العمل في المزارع...");
                 }
-                currentStage = FarmStage.HARVEST;
+                if (farmGearManager.shouldFetchFarmGearOnStart(player) && farmGearManager.beginFetchFarmGear(client)) {
+                    currentStage = FarmStage.FETCH_FARM_GEAR;
+                } else {
+                    currentStage = FarmStage.HARVEST;
+                }
                 actionsInCurrentFarm = 0;
                 consecutiveEmptyFarms = 0;
                 unreachablePositions.clear();
@@ -681,6 +825,33 @@ public class FarmBotController {
             }
         }
 
+        // معالجة مرحلة مغادرة الزراعة وإيداع كل الحبوب والمعدات أولاً (لا يقاطعها النوم الليلي)
+        if (currentStage == FarmStage.STORE_FARM_GEAR) {
+            boolean done = farmGearManager.tickStoreFarmGear(
+                client,
+                player,
+                level,
+                gameMode,
+                this::navigateAndOpenContainer,
+                () -> {
+                    if (isDriving) {
+                        releaseControls(client);
+                        isDriving = false;
+                    }
+                },
+                () -> {
+                    resetNavPath();
+                    cooldownTicks = 12;
+                }
+            );
+            if (done) {
+                FarmGearManager.PendingActivity pending = farmGearManager.getPendingActivity();
+                stopInternal(client, false);
+                farmGearManager.launchPendingActivityAfterFarmStop(client, pending);
+            }
+            return;
+        }
+
         // معالجة مرحلة النوم
         if (currentStage == FarmStage.SLEEP) {
             handleSleepStage(client, player, level, gameMode);
@@ -697,6 +868,34 @@ public class FarmBotController {
                 isDriving = false;
             }
             handleSleepStage(client, player, level, gameMode);
+            return;
+        }
+
+        // معالجة مرحلة جلب معدات الزراعة (الفأس الزراعي) من صندوق السماد عند العودة للزراعة
+        if (currentStage == FarmStage.FETCH_FARM_GEAR) {
+            boolean done = farmGearManager.tickFetchFarmGear(
+                client,
+                player,
+                level,
+                gameMode,
+                this::navigateAndOpenContainer,
+                () -> {
+                    if (isDriving) {
+                        releaseControls(client);
+                        isDriving = false;
+                    }
+                },
+                () -> {
+                    resetNavPath();
+                    cooldownTicks = 12;
+                }
+            );
+            if (done) {
+                currentStage = FarmStage.HARVEST;
+                if (!BotEquipmentHelper.isCriticalHealthForTotem(player)) {
+                    FightBotController.getInstance().ensureHoeInOffhand(client, player, gameMode);
+                }
+            }
             return;
         }
 
@@ -725,7 +924,7 @@ public class FarmBotController {
         }
 
         // التحقق من جمع ستاك كامل (64) من السماد للذهاب لتفريغه في صندوق السماد
-        if (countItemInInventory(player, Items.BONE_MEAL) >= 64) {
+        if (fertilizerRetryCooldownTicks <= 0 && countItemInInventory(player, Items.BONE_MEAL) >= 64) {
             BlockPos fertChest = FarmAreaManager.getInstance().getFertilizerChestPos();
             if (fertChest != null) {
                 sendChatMessage(client, "§e[Bot] تم جمع ستاك كامل (64) من السماد! يتوجه البوت الآن لتفريغه في صندوق السماد...");
@@ -924,27 +1123,37 @@ public class FarmBotController {
                         }
 
                         if (neededCrop != null && !hasSeedInInventory(player, neededCrop) && !areasOutOfSeeds.contains(currentArea.getName())) {
-                            BlockPos withdrawChest = findNextWithdrawChest(level, currentArea, neededCrop, Collections.emptySet());
-                            if (withdrawChest != null) {
-                                FarmArea.ChestRole roleLabel = currentArea.hasSeparateSeedChestsForCrop(neededCrop)
-                                    ? FarmArea.ChestRole.SEED
-                                    : FarmArea.ChestRole.CROP;
-                                sendChatMessage(client, "§e[Bot] نفذت بذور §a" + neededCrop.getArabicName() + "§e من الحقيبة! يتوجه البوت لجلب البذور من صندوق §b" + roleLabel.getArabicLabel() + "§e لمزرعة §a" + currentArea.getName() + "§e...");
-                                visitedWithdrawChests.clear();
-                                targetWithdrawArea = currentArea;
-                                targetWithdrawCrop = neededCrop;
-                                targetWithdrawChestPos = withdrawChest;
-                                currentStage = FarmStage.WITHDRAW;
-                                resetNavPath();
-                                withdrawTimeoutTicks = 0;
-                                if (isDriving) {
-                                    releaseControls(client);
-                                    isDriving = false;
+                            // إذا كانت الحقيبة ممتلئة ولا تقبل أي بذرة، نبدأ التفريغ أولاً بدلاً من الدخول في حلقة سحب فاشلة
+                            if (!BotContainerHelper.canInventoryAcceptItem(player, new ItemStack(neededCrop.getSeedItem()))) {
+                                if (tryStartDepositCycle(client, player, level, areas, "الحقيبة ممتلئة قبل جلب البذور")) {
+                                    return;
                                 }
-                                return;
-                            } else {
-                                sendChatMessage(client, "§c[Bot] نفذت بذور §e" + neededCrop.getArabicName() + "§c في مزرعة §e" + currentArea.getName() + "§c ولا يوجد صندوق مرتبط بها!");
+                                sendChatMessage(client, "§e[Bot] الحقيبة ممتلئة ولا توجد مساحة لسحب بذور §a" + neededCrop.getArabicName() + "§e؛ تجاوز الزراعة لهذه الدورة.");
                                 areasOutOfSeeds.add(currentArea.getName());
+                            } else {
+                                BlockPos withdrawChest = findNextWithdrawChest(level, currentArea, neededCrop, Collections.emptySet());
+                                if (withdrawChest != null) {
+                                    FarmArea.ChestRole roleLabel = currentArea.hasSeparateSeedChestsForCrop(neededCrop)
+                                        ? FarmArea.ChestRole.SEED
+                                        : FarmArea.ChestRole.CROP;
+                                    sendChatMessage(client, "§e[Bot] نفذت بذور §a" + neededCrop.getArabicName() + "§e من الحقيبة! يتوجه البوت لجلب البذور من صندوق §b" + roleLabel.getArabicLabel() + "§e لمزرعة §a" + currentArea.getName() + "§e...");
+                                    visitedWithdrawChests.clear();
+                                    chestSession.reset();
+                                    targetWithdrawArea = currentArea;
+                                    targetWithdrawCrop = neededCrop;
+                                    targetWithdrawChestPos = withdrawChest;
+                                    currentStage = FarmStage.WITHDRAW;
+                                    resetNavPath();
+                                    withdrawTimeoutTicks = 0;
+                                    if (isDriving) {
+                                        releaseControls(client);
+                                        isDriving = false;
+                                    }
+                                    return;
+                                } else {
+                                    sendChatMessage(client, "§c[Bot] نفذت بذور §e" + neededCrop.getArabicName() + "§c في مزرعة §e" + currentArea.getName() + "§c ولا يوجد صندوق مرتبط بها!");
+                                    areasOutOfSeeds.add(currentArea.getName());
+                                }
                             }
                         }
                     }
@@ -1276,7 +1485,11 @@ public class FarmBotController {
         double effectiveStopDist = blockedByFence ? 0.6 : Math.max(0.45, Math.min(reachDistance - 0.35, 2.2));
         int distManhattan = Math.abs(player.blockPosition().getX() - goalPos.getX())
             + Math.abs(player.blockPosition().getZ() - goalPos.getZ());
-        int maxNodes = distManhattan > 25 ? 15000 : 4000;
+        boolean farFromTarget = distManhattan > 12;
+        int maxNodes = distManhattan > 30 ? 18000 : (farFromTarget ? 12000 : 4000);
+        FarmPathfinder.PathOptions navOptions = farFromTarget
+            ? FarmPathfinder.PathOptions.COMBAT_FOLLOW
+            : FarmPathfinder.PathOptions.FARM_DEFAULT;
 
         BotNavigator.NavResult navResult = farmNavigator.navigateTo(
             client,
@@ -1290,15 +1503,16 @@ public class FarmBotController {
             ROTATION_SPEED,
             true,
             maxNodes,
-            FarmPathfinder.PathOptions.FARM_DEFAULT,
-            true,
+            navOptions,
+            !farFromTarget,
             true,
             null
         );
 
         if (navResult == BotNavigator.NavResult.BLOCKED_UNREACHABLE || farmNavigator.didLastStepFailUnreachable()) {
             targetStuckTicks++;
-            if (targetStuckTicks > 4) {
+            int stuckLimit = farFromTarget ? 35 : 6;
+            if (targetStuckTicks > stuckLimit) {
                 if (distManhattan <= 15) {
                     unreachablePositions.add(goalPos);
                 }
@@ -1380,6 +1594,7 @@ public class FarmBotController {
             client.options.keyRight.setDown(false);
             client.options.keyJump.setDown(false);
             client.options.keySprint.setDown(false);
+            client.options.keyShift.setDown(false);
             if (!FightBotController.getInstance().isDefending() && !FightBotController.getInstance().isInFarmCombat()) {
                 client.options.keyUse.setDown(false);
             }
@@ -2106,7 +2321,7 @@ public class FarmBotController {
     }
 
     /**
-     * التحرك نحو حاوية وفتحها، مع إرجاع false فوراً إذا ثبت عدم وجود حاوية في الموقع القريب.
+     * التحرك نحو حاوية وفتحها بأمان، مع إرجاع false فوراً إذا ثبت عدم وجود حاوية في الموقع القريب.
      */
     private boolean navigateAndOpenContainer(
             Minecraft client,
@@ -2115,16 +2330,21 @@ public class FarmBotController {
             MultiPlayerGameMode gameMode,
             BlockPos chestPos) {
         if (chestPos == null) return false;
+        if (BotContainerHelper.hasOpenContainer(player)) {
+            return true;
+        }
         double cx = chestPos.getX() + 0.5;
         double cy = chestPos.getY() + 0.5;
         double cz = chestPos.getZ() + 0.5;
         double distSq = player.distanceToSqr(cx, cy, cz);
 
         if (distSq <= 8.0 * 8.0 && !FarmAreaManager.isStorageContainerBlock(level.getBlockState(chestPos))) {
+            chestAimTicks = 0;
             return false;
         }
 
         if (distSq > 2.8 * 2.8) {
+            chestAimTicks = 0;
             navigateTowards(client, player, level, chestPos, cx, cy, cz, 2.5);
         } else {
             resetNavPath();
@@ -2133,7 +2353,13 @@ public class FarmBotController {
                 isDriving = false;
             }
 
-            smoothLookAt(player, cx, cy, cz, ROTATION_SPEED);
+            BotContainerHelper.prepareForChestInteract(client, player);
+            boolean aimed = smoothLookAt(player, cx, cy, cz, ROTATION_SPEED);
+            chestAimTicks++;
+            if (!aimed && chestAimTicks < 8) {
+                return true;
+            }
+            chestAimTicks = 0;
 
             BlockHitResult hit = new BlockHitResult(
                 new Vec3(cx, cy, cz),
@@ -2141,9 +2367,10 @@ public class FarmBotController {
                 chestPos,
                 false
             );
+            BotGlobalManager.getInstance().notifyBotContainerInteraction();
             gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
             player.swing(InteractionHand.MAIN_HAND);
-            cooldownTicks = 15; // انتظار استجابة السيرفر وفتح الحاوية
+            cooldownTicks = 20; // انتظار استجابة السيرفر وفتح الحاوية (يُصفّر فور فتح الشاشة لبدء WAIT_SYNC)
         }
         return true;
     }
@@ -2213,41 +2440,55 @@ public class FarmBotController {
         }
 
         // إذا كان الصندوق مفتوحاً بالفعل (شاشة الحاوية مفتوحة)
-        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+        if (BotContainerHelper.hasOpenContainer(player)) {
             if (isDriving) {
                 releaseControls(client);
                 isDriving = false;
             }
 
-            if (withdrawCloseDelay == 0) {
-                lastWithdrawnCount = withdrawSeedsFromOpenChest(player, gameMode, targetWithdrawCrop);
-                withdrawCloseDelay = 4; // انتظار 4 نبضات لضمان معالجة السيرفر لحزم النقل
+            BotContainerHelper.StepResult result = chestSession.stepWithdraw(
+                client,
+                player,
+                gameMode,
+                stack -> stack.is(targetWithdrawCrop.getSeedItem()),
+                128,
+                false,
+                null
+            );
+            if (!result.finished()) {
                 return;
             }
 
-            if (withdrawCloseDelay > 1) {
-                withdrawCloseDelay--;
-                return;
-            }
-
-            withdrawCloseDelay = 0;
-            player.closeContainer();
-
-            if (lastWithdrawnCount > 0) {
-                sendChatMessage(client, "§a[Bot] تم سحب §e" + lastWithdrawnCount + " §aحبة بذور (" + targetWithdrawCrop.getArabicName() + ") من الصندوق بنجاح! استئناف الزراعة...");
+            if (result.actualMovedItems() > 0) {
+                sendChatMessage(client, "§a[Bot] تم سحب §e" + result.actualMovedItems() + " §aحبة بذور (" + targetWithdrawCrop.getArabicName() + ") من الصندوق بنجاح! استئناف الزراعة...");
                 currentStage = FarmStage.PLANT;
                 targetWithdrawArea = null;
                 targetWithdrawCrop = null;
                 targetWithdrawChestPos = null;
                 visitedWithdrawChests.clear();
                 withdrawTimeoutTicks = 0;
-                cooldownTicks = 15;
+                cooldownTicks = 12;
+            } else if (!BotContainerHelper.canInventoryAcceptItem(player, new ItemStack(targetWithdrawCrop.getSeedItem()))) {
+                // الحقيبة ممتلئة ولم تسحب شيئاً: التوجه للتفريغ أولاً بدلاً من تكرار فتح الصندوق
+                String blockedArea = targetWithdrawArea.getName();
+                targetWithdrawArea = null;
+                targetWithdrawCrop = null;
+                targetWithdrawChestPos = null;
+                visitedWithdrawChests.clear();
+                withdrawTimeoutTicks = 0;
+                cooldownTicks = 12;
+                List<FarmArea> activeAreas = FarmAreaManager.getInstance().getActiveAreas();
+                if (!tryStartDepositCycle(client, player, level, activeAreas, "الحقيبة ممتلئة أثناء سحب البذور")) {
+                    sendChatMessage(client, "§e[Bot] الحقيبة ممتلئة ولا يمكن سحب بذور لمزرعة §e" + blockedArea + "§e؛ تجاوز الزراعة لهذه الدورة.");
+                    areasOutOfSeeds.add(blockedArea);
+                    currentStage = FarmStage.HARVEST;
+                }
             } else {
                 advanceOrFinishWithdraw(client, level, "لا توجد بذور (" + targetWithdrawCrop.getArabicName() + ") في هذا الصندوق!");
             }
             return;
         } else {
-            withdrawCloseDelay = 0;
+            chestSession.reset();
         }
 
         // مهلة الوصول للصندوق (20 ثانية = 400 نبضة)
@@ -2262,41 +2503,20 @@ public class FarmBotController {
         }
     }
 
-    /**
-     * سحب البذور من الصندوق المفتوح ونقلها لحقيبة اللاعب عبر Quick Move
-     */
-    private int withdrawSeedsFromOpenChest(LocalPlayer player, MultiPlayerGameMode gameMode, FarmCrop crop) {
-        var menu = player.containerMenu;
-        if (menu == null) return 0;
-
-        int totalWithdrawn = 0;
-        int maxToTake = 128; // سحب ما يصل إلى حزمتين (128 بذرة)
-
-        for (int slotId = 0; slotId < menu.slots.size(); slotId++) {
-            if (totalWithdrawn >= maxToTake) break;
-
-            var slot = menu.getSlot(slotId);
-            // البحث فقط في خانات الصندوق (وليس في حقيبة اللاعب)
-            if (slot.container != player.getInventory()) {
-                ItemStack stack = slot.getItem();
-                if (!stack.isEmpty() && stack.is(crop.getSeedItem())) {
-                    int count = stack.getCount();
-                    gameMode.handleContainerInput(menu.containerId, slotId, 0, ContainerInput.QUICK_MOVE, player);
-                    totalWithdrawn += count;
-                }
-            }
-        }
-        return totalWithdrawn;
-    }
-
     private boolean tryStartDepositCycle(
             Minecraft client,
             LocalPlayer player,
             ClientLevel level,
             List<FarmArea> activeAreas,
             String reasonPrefix) {
+        if (depositRetryCooldownTicks > 0) {
+            return false;
+        }
         visitedDepositChests.clear();
         activeDepositPlan = null;
+        activeDepositReservedSlots = Collections.emptySet();
+        depositCycleActualMovedItems = 0;
+        chestSession.reset();
         attemptedOutputChestsCrops.clear();
         attemptedSeedChestsCrops.clear();
         clearOverflowFullCrops();
@@ -2368,41 +2588,47 @@ public class FarmBotController {
         }
 
         // إذا كان الصندوق مفتوحاً بالفعل (شاشة الحاوية مفتوحة)
-        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+        if (BotContainerHelper.hasOpenContainer(player)) {
             if (isDriving) {
                 releaseControls(client);
                 isDriving = false;
             }
 
             List<FarmArea> activeAreas = FarmAreaManager.getInstance().getActiveAreas();
-            if (depositCloseDelay == 0) {
-                DepositPlan plan = buildDepositPlan(targetDepositChestPos, activeAreas, level, visitedDepositChests);
-                activeDepositPlan = plan;
-                lastDepositedCount = depositSurplusIntoOpenChest(player, gameMode, plan);
-                depositCloseDelay = 4; // انتظار 4 نبضات لضمان معالجة السيرفر لحزم الإيداع
-                return;
+            if (!chestSession.isActive()) {
+                activeDepositPlan = buildDepositPlan(targetDepositChestPos, activeAreas, level, visitedDepositChests);
+                activeDepositReservedSlots = findSeedReserveSlotIds(player, player.containerMenu);
             }
-
-            if (depositCloseDelay > 1) {
-                depositCloseDelay--;
-                return;
-            }
-
-            depositCloseDelay = 0;
-            player.closeContainer();
 
             DepositPlan usedPlan = activeDepositPlan != null
                 ? activeDepositPlan
                 : buildDepositPlan(targetDepositChestPos, activeAreas, level, visitedDepositChests);
+            Set<Integer> reservedSlots = activeDepositReservedSlots;
+
+            BotContainerHelper.StepResult result = chestSession.stepDeposit(
+                client,
+                player,
+                gameMode,
+                stack -> isFarmDepositItem(stack.getItem()) && shouldDepositItemWithPlan(stack.getItem(), usedPlan),
+                (slotId, stack) -> isFarmDepositItem(stack.getItem())
+                    && shouldDepositItemWithPlan(stack.getItem(), usedPlan)
+                    && !reservedSlots.contains(slotId)
+            );
+            if (!result.finished()) {
+                return;
+            }
+
+            activeDepositReservedSlots = Collections.emptySet();
+            depositCycleActualMovedItems += result.actualMovedItems();
             recordAttemptedDepositPlan(usedPlan, activeAreas, level);
             markChestVisited(level, visitedDepositChests, targetDepositChestPos);
 
-            if (lastDepositedCount > 0) {
-                sendChatMessage(client, "§a[Bot] تم تفريغ (" + lastDepositedCount + " حزمة) في صندوق §b"
+            if (result.actualMovedItems() > 0) {
+                sendChatMessage(client, "§a[Bot] تم تفريغ (§e" + result.actualMovedItems() + " حبة§a) في صندوق §b"
                     + targetDepositRole.getArabicLabel() + "§a لمزرعة §e" + targetDepositArea.getName() + "§a بنجاح!");
             } else {
                 sendChatMessage(client, "§e[Bot] تم فحص صندوق §b" + targetDepositRole.getArabicLabel()
-                    + "§e لمزرعة §e" + targetDepositArea.getName() + "§e؛ لا توجد عناصر مناسبة إضافية أو الصندوق ممتلئ!");
+                    + "§e لمزرعة §e" + targetDepositArea.getName() + "§e؛ لا توجد مساحة إضافية أو عناصر زائدة مناسبة!");
             }
 
             DepositStop nextStop = findNextDepositStop(player, level, activeAreas, visitedDepositChests);
@@ -2412,14 +2638,15 @@ public class FarmBotController {
                 applyDepositStop(nextStop);
                 depositTimeoutTicks = 0;
                 resetNavPath();
-                cooldownTicks = 15;
+                cooldownTicks = 12;
                 return;
             }
 
             handlePostDepositFullChests(client, player, level, activeAreas);
             return;
         } else {
-            depositCloseDelay = 0;
+            chestSession.reset();
+            activeDepositReservedSlots = Collections.emptySet();
         }
 
         // إذا لم يكن الصندوق مفتوحاً بعد، نتحرك نحوه مع مراقبة الوقت وتوفر البلوكة
@@ -2492,6 +2719,10 @@ public class FarmBotController {
      * فحص هل العنصر من محاصيل المزرعة ومنتجات الحصاد التي يتم إيداعها في الصندوق
      */
     private boolean isFarmDepositItem(net.minecraft.world.item.Item item) {
+        return isFarmDepositItemStatic(item);
+    }
+
+    public static boolean isFarmDepositItemStatic(net.minecraft.world.item.Item item) {
         return item == net.minecraft.world.item.Items.WHEAT
             || item == net.minecraft.world.item.Items.BEETROOT
             || item == net.minecraft.world.item.Items.POISONOUS_POTATO
@@ -2520,6 +2751,10 @@ public class FarmBotController {
     }
 
     private static boolean isOtherSeedMiscItem(Item item) {
+        return isOtherSeedMiscItemStatic(item);
+    }
+
+    public static boolean isOtherSeedMiscItemStatic(Item item) {
         return item == Items.PUMPKIN_SEEDS
             || item == Items.MELON_SEEDS
             || item == Items.TORCHFLOWER_SEEDS
@@ -2527,6 +2762,10 @@ public class FarmBotController {
     }
 
     private static FarmCrop getCropForOutputItem(Item item) {
+        return getCropForOutputItemStatic(item);
+    }
+
+    public static FarmCrop getCropForOutputItemStatic(Item item) {
         if (item == null) return null;
         if (item == Items.WHEAT) return FarmCrop.WHEAT;
         if (item == Items.BEETROOT) return FarmCrop.BEETROOT;
@@ -2537,6 +2776,10 @@ public class FarmBotController {
     }
 
     private static FarmCrop getCropForDistinctSeedItem(Item item) {
+        return getCropForDistinctSeedItemStatic(item);
+    }
+
+    public static FarmCrop getCropForDistinctSeedItemStatic(Item item) {
         if (item == null) return null;
         if (item == Items.WHEAT_SEEDS) return FarmCrop.WHEAT;
         if (item == Items.BEETROOT_SEEDS) return FarmCrop.BEETROOT;
@@ -2562,16 +2805,36 @@ public class FarmBotController {
             }
         }
 
+        // إيقاف العمل في المزارع المرتبطة بأي محصول امتلأت صناديقه فوراً (حتى لو وُجد كومبوستر)
+        if (hasOverflowFullCrops()) {
+            for (FarmArea area : activeAreas) {
+                if (fullChestPausedFarms.contains(area.getName())) continue;
+                Set<FarmCrop> areaCrops = getCropsInArea(level, area);
+                for (FarmCrop c : areaCrops) {
+                    boolean outputAffected = !area.getCropChests().isEmpty() && fullOutputChestCrops.contains(c);
+                    boolean seedAffected = fullSeedChestCrops.contains(c)
+                        && (area.hasSeparateSeedChestsForCrop(c) || !area.getCropChests().isEmpty());
+                    if (outputAffected || seedAffected) {
+                        fullChestPausedFarms.add(area.getName());
+                        sendChatMessage(client, "§c[Bot] تم إيقاف زراعة مزرعة §e" + area.getName() + "§c (" + c.getArabicName() + ") لامتلاء صناديقها المخصصة!");
+                        break;
+                    }
+                }
+            }
+        }
+
         if (hasOverflowFullCrops() && hasAnyCompostableSurplus(player)) {
-            BlockPos composter = findNearbyComposter(player, level, 36);
+            BlockPos composter = findNearbyComposter(player, level, 48);
             if (composter != null) {
-                sendChatMessage(client, "§e[Bot] لم يجد مساحة في الصناديق المخصصة! يتوجه الآن إلى أقرب كومبوستر لتحويل الفائض إلى سماد...");
+                sendChatMessage(client, "§e[Bot] الصناديق المخصصة ممتلئة! تم إيقاف زراعة المحصول الممتلئ ويتوجه البوت الآن للكومبوستر لتحويل كل الفائض إلى سماد...");
                 targetComposterPos = composter;
                 currentStage = FarmStage.COMPOST;
                 compostTimeoutTicks = 0;
                 resetNavPath();
                 visitedDepositChests.clear();
                 activeDepositPlan = null;
+                activeDepositReservedSlots = Collections.emptySet();
+                depositCycleActualMovedItems = 0;
                 attemptedOutputChestsCrops.clear();
                 attemptedSeedChestsCrops.clear();
                 targetDepositArea = null;
@@ -2580,35 +2843,25 @@ public class FarmBotController {
                 cooldownTicks = 15;
                 return;
             }
-            sendChatMessage(client, "§c[Bot] الصناديق المخصصة ممتلئة ولكن لم يتم العثور على أي كومبوستر قريب في المحيط (نطاق 36 بلوكة)!");
+            sendChatMessage(client, "§c[Bot] الصناديق المخصصة ممتلئة ولكن لم يتم العثور على أي كومبوستر قريب في المحيط (نطاق 48 بلوكة)!");
         }
 
         if (hasOverflowFullCrops()) {
-            for (FarmArea area : activeAreas) {
-                Set<FarmCrop> areaCrops = getCropsInArea(level, area);
-                for (FarmCrop c : areaCrops) {
-                    boolean outputAffected = !area.getCropChests().isEmpty() && fullOutputChestCrops.contains(c);
-                    boolean seedAffected = fullSeedChestCrops.contains(c)
-                        && (area.hasSeparateSeedChestsForCrop(c) || !area.getCropChests().isEmpty());
-                    if (outputAffected || seedAffected) {
-                        fullChestPausedFarms.add(area.getName());
-                        sendChatMessage(client, "§c[Bot] تم إيقاف العمل في مزرعة §e" + area.getName() + "§c (" + c.getArabicName() + ") مؤقتاً لامتلاء الصناديق وعدم توفر أداة سماد لتفريغ الفائض.");
-                        break;
-                    }
-                }
-            }
             clearOverflowFullCrops();
 
             if (fullChestPausedFarms.containsAll(activeAreas.stream().map(FarmArea::getName).toList())) {
-                sendChatMessage(client, "§c[Bot] تم إيقاف جميع المزارع مؤقتاً لامتلاء صناديقها وعدم توفر أداة سماد! إيقاف البوت لحين إفراغ الصناديق.");
+                sendChatMessage(client, "§c[Bot] تم إيقاف جميع المزارع لامتلاء صناديقها المخصصة! إيقاف البوت لحين إفراغ الصناديق.");
                 stop(client);
                 return;
             }
         }
 
+        int totalMovedInCycle = depositCycleActualMovedItems;
         clearOverflowFullCrops();
         visitedDepositChests.clear();
         activeDepositPlan = null;
+        activeDepositReservedSlots = Collections.emptySet();
+        depositCycleActualMovedItems = 0;
         attemptedOutputChestsCrops.clear();
         attemptedSeedChestsCrops.clear();
         targetDepositArea = null;
@@ -2616,7 +2869,16 @@ public class FarmBotController {
         depositTimeoutTicks = 0;
         currentStage = FarmStage.HARVEST;
         cooldownTicks = 20;
-        sendChatMessage(client, "§a[Bot] اكتمل تفريغ كافة المحاصيل والبذور في الصناديق! استئناف دورة الزراعة...");
+        if (totalMovedInCycle > 0) {
+            sendChatMessage(client, "§a[Bot] اكتمل تفريغ المحاصيل والبذور في الصناديق (" + totalMovedInCycle + " حبة)! استئناف دورة الزراعة...");
+        } else {
+            depositRetryCooldownTicks = 300; // منع تكرار فتح الصناديق الممتلئة أو غير الملائمة لمدة 15 ثانية
+            sendChatMessage(client, "§e[Bot] لم يُفرَّغ أي عنصر في هذه الجولة (الصناديق ممتلئة أو لا توجد عناصر فائضة تقبلها الصناديق)؛ تأجيل محاولة التفريغ التالية 15 ثانية.");
+        }
+    }
+
+    public Set<FarmCrop> collectCropsInArea(ClientLevel level, FarmArea area) {
+        return getCropsInArea(level, area);
     }
 
     /**
@@ -2732,10 +2994,9 @@ public class FarmBotController {
                     }
                 }
 
-                boolean hasOtherUnvisitedCropChest = area.getCropChests().stream()
-                    .anyMatch(c -> !FarmAreaManager.isSameStorageContainer(level, c, chestPos)
-                        && !isChestVisited(level, excludedChests, c));
-                if (hasOtherUnvisitedCropChest) {
+                boolean hasOtherCropChest = area.getCropChests().stream()
+                    .anyMatch(c -> !FarmAreaManager.isSameStorageContainer(level, c, chestPos));
+                if (hasOtherCropChest) {
                     outputsWithOtherUnvisitedChests.addAll(areaCrops);
                     if (!hasDedicatedSeedChests) {
                         for (FarmCrop c : areaCrops) {
@@ -2752,10 +3013,9 @@ public class FarmBotController {
                             cropsWithDedicatedSeedChests.add(c);
                         }
                     }
-                    boolean hasOtherUnvisitedSeedChest = area.getSeedChests().stream()
-                        .anyMatch(c -> !FarmAreaManager.isSameStorageContainer(level, c, chestPos)
-                            && !isChestVisited(level, excludedChests, c));
-                    if (hasOtherUnvisitedSeedChest) {
+                    boolean hasOtherSeedChest = area.getSeedChests().stream()
+                        .anyMatch(c -> !FarmAreaManager.isSameStorageContainer(level, c, chestPos));
+                    if (hasOtherSeedChest) {
                         for (FarmCrop c : areaCrops) {
                             if (c.hasDistinctSeedItem()) {
                                 seedsWithOtherUnvisitedChests.add(c);
@@ -2766,28 +3026,21 @@ public class FarmBotController {
             }
         }
 
-        // إضافة المحاصيل العاملة التي لا تملك صندوقاً آخراً مستقلاً في هذه الجولة، مع احترام فصل البذور عن المحصول
-        Set<FarmCrop> workingCrops = getActiveWorkingCrops(level, activeAreas);
-        for (FarmCrop workingCrop : workingCrops) {
-            if (actsAsCropChest && !outputsWithOtherUnvisitedChests.contains(workingCrop)) {
-                targetOutputCrops.add(workingCrop);
-            }
-            if (workingCrop.hasDistinctSeedItem() && !seedsWithOtherUnvisitedChests.contains(workingCrop)) {
-                if (actsAsSeedChest || (actsAsCropChest && !cropsWithDedicatedSeedChests.contains(workingCrop))) {
-                    targetSeedCrops.add(workingCrop);
-                }
-            }
-        }
+        // عدم خلط المحاصيل في صناديق مزارع أخرى عند امتلاء صندوقها المخصص:
+        // يقبل كل صندوق فقط محاصيل وبذور المزرعة المرتبطة به، ولا تسرق مزرعة AUTO محاصيل لها صناديق مخصصة أخرى.
+        Set<FarmCrop> excludedOutputs = EnumSet.copyOf(outputsWithOtherUnvisitedChests);
+        excludedOutputs.removeAll(targetOutputCrops);
 
         Set<FarmCrop> excludedSeeds = EnumSet.copyOf(seedsWithOtherUnvisitedChests);
         if (!actsAsSeedChest) {
             excludedSeeds.addAll(cropsWithDedicatedSeedChests);
         }
+        excludedSeeds.removeAll(targetSeedCrops);
 
         return new DepositPlan(
             targetOutputCrops,
             targetSeedCrops,
-            outputsWithOtherUnvisitedChests,
+            excludedOutputs,
             excludedSeeds,
             allowUnmappedOutputs,
             allowUnmappedSeeds
@@ -2869,46 +3122,6 @@ public class FarmBotController {
     }
 
     /**
-     * تفريغ المحاصيل الفائضة في الصندوق المفتوح لجميع المحاصيل العاملة المسموحة في هذا الصندوق
-     * مع الاحتفاظ بـ 64 حبة فقط من البذور لإعادة الزراعة.
-     */
-    private int depositSurplusIntoOpenChest(LocalPlayer player, MultiPlayerGameMode gameMode, DepositPlan plan) {
-        AbstractContainerMenu menu = player.containerMenu;
-        if (menu == null || plan == null) return 0;
-
-        Set<Integer> reservedSeedSlots = findSeedReserveSlotIds(player, menu);
-        int totalDeposited = 0;
-
-        for (int slotId = 0; slotId < menu.slots.size(); slotId++) {
-            var slot = menu.getSlot(slotId);
-            if (slot.container != player.getInventory()) {
-                continue;
-            }
-            ItemStack stack = slot.getItem();
-            if (stack.isEmpty()) continue;
-
-            Item item = stack.getItem();
-            if (!isFarmDepositItem(item)) {
-                continue; // ليس محصولاً أو غرضاً زراعياً
-            }
-
-            if (!shouldDepositItemWithPlan(item, plan)) {
-                continue; // ينتمي لصندوق مخصص آخر لم يُزر بعد في هذه الجولة
-            }
-
-            if (reservedSeedSlots.contains(slotId)) {
-                continue; // الاحتفاظ بـ 64 بذرة لإعادة الزراعة
-            }
-
-            // نقل الستاك بالكامل إلى الصندوق عبر Shift-Click (Quick Move)
-            gameMode.handleContainerInput(menu.containerId, slotId, 0, ContainerInput.QUICK_MOVE, player);
-            totalDeposited++;
-        }
-
-        return totalDeposited;
-    }
-
-    /**
      * البحث عن أقرب كومبوستر (Composter) في المحيط ضمن نصف القطر المحدد
      */
     private BlockPos findNearbyComposter(LocalPlayer player, ClientLevel level, int radius) {
@@ -2946,7 +3159,8 @@ public class FarmBotController {
             ItemStack stack = inv.getItem(i);
             if (stack.isEmpty()) continue;
             Item item = stack.getItem();
-            if (item == Items.BAKED_POTATO || BotFoodManager.getInstance().isAllowed(stack)) continue; // حماية طعام البوت دائماً
+            if (item == Items.BAKED_POTATO) continue; // حماية البطاطا المشوية دائماً
+            if (!isPlantedSeed(item) && BotFoodManager.getInstance().isAllowed(stack)) continue; // حماية الأطعمة المسموحة غير الزراعية (أما الجزر/البطاطا فيُحمى منها 64 حبة أدناه)
             if (!ComposterBlock.COMPOSTABLES.containsKey(item)) continue; // عنصر يقبله الكومبوستر
 
             // التمييز بين امتلاء صناديق البذور وامتلاء صناديق المحصول
@@ -3045,7 +3259,7 @@ public class FarmBotController {
      */
     private void handleCompostStage(Minecraft client, LocalPlayer player, ClientLevel level, MultiPlayerGameMode gameMode) {
         // فحص هل تم جمع ستاك كامل (64) من السماد للذهاب لتفريغه في صندوق السماد
-        if (countItemInInventory(player, Items.BONE_MEAL) >= 64 && FarmAreaManager.getInstance().getFertilizerChestPos() != null) {
+        if (fertilizerRetryCooldownTicks <= 0 && countItemInInventory(player, Items.BONE_MEAL) >= 64 && FarmAreaManager.getInstance().getFertilizerChestPos() != null) {
             // التحقق من جمع أي سماد متبق بجوار الكومبوستر أولاً قبل المغادرة
             ItemEntity droppedBoneMeal = findNearbyDroppedBoneMeal(player, level, targetComposterPos, 5.0);
             if (droppedBoneMeal != null && collectBoneMealTicks < 60) {
@@ -3067,9 +3281,9 @@ public class FarmBotController {
         }
 
         if (targetComposterPos == null) {
-            targetComposterPos = findNearbyComposter(player, level, 36);
+            targetComposterPos = findNearbyComposter(player, level, 48);
             if (targetComposterPos == null) {
-                sendChatMessage(client, "§c[Bot] تعذر العثور على أي كومبوستر في المحيط (نطاق 36 بلوكة)!");
+                sendChatMessage(client, "§c[Bot] تعذر العثور على أي كومبوستر في المحيط (نطاق 48 بلوكة)!");
                 clearOverflowFullCrops();
                 currentStage = FarmStage.HARVEST;
                 return;
@@ -3179,7 +3393,7 @@ public class FarmBotController {
             cooldownTicks = 20;
 
             // فحص هل تم جمع ستاك سماد كامل (64)
-            if (countItemInInventory(player, Items.BONE_MEAL) >= 64 && FarmAreaManager.getInstance().getFertilizerChestPos() != null) {
+            if (fertilizerRetryCooldownTicks <= 0 && countItemInInventory(player, Items.BONE_MEAL) >= 64 && FarmAreaManager.getInstance().getFertilizerChestPos() != null) {
                 sendChatMessage(client, "§e[Bot] أصبح لديك ستاك كامل (64) من السماد! يتوجه الآن لتفريغه في صندوق السماد...");
                 currentStage = FarmStage.DEPOSIT_FERTILIZER;
                 fertilizerTimeoutTicks = 0;
@@ -3205,54 +3419,43 @@ public class FarmBotController {
     }
 
     /**
-     * تفريغ ستاكات السماد (Bone Meal) في صندوق السماد المفتوح
-     */
-    private int depositBoneMealIntoOpenChest(LocalPlayer player, MultiPlayerGameMode gameMode) {
-        var menu = player.containerMenu;
-        if (menu == null) return 0;
-
-        int count = 0;
-        for (int slotId = 0; slotId < menu.slots.size(); slotId++) {
-            var slot = menu.getSlot(slotId);
-            if (slot.container == player.getInventory()) {
-                ItemStack stack = slot.getItem();
-                if (!stack.isEmpty() && stack.is(Items.BONE_MEAL)) {
-                    gameMode.handleContainerInput(menu.containerId, slotId, 0, ContainerInput.QUICK_MOVE, player);
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    /**
-     * معالجة الذهاب لصندوق السماد وتفريغ ستاك السماد (Bone Meal) فيه
+     * معالجة الذهاب لصندوق السماد وتفريغ ستاك السماد (Bone Meal) فيه بأمان مع انتظار مزامنة السيرفر.
      */
     private void handleDepositFertilizerStage(Minecraft client, LocalPlayer player, ClientLevel level, MultiPlayerGameMode gameMode) {
         BlockPos chestPos = FarmAreaManager.getInstance().getFertilizerChestPos();
         if (chestPos == null) {
+            chestSession.reset();
             currentStage = FarmStage.HARVEST;
             return;
         }
 
         // إذا كانت الحاوية مفتوحة بالفعل
-        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+        if (BotContainerHelper.hasOpenContainer(player)) {
             if (isDriving) {
                 releaseControls(client);
                 isDriving = false;
             }
 
-            int depositedStacks = depositBoneMealIntoOpenChest(player, gameMode);
-            player.closeContainer();
+            BotContainerHelper.StepResult result = chestSession.stepDeposit(
+                client,
+                player,
+                gameMode,
+                stack -> stack.is(Items.BONE_MEAL),
+                (slotId, stack) -> stack.is(Items.BONE_MEAL)
+            );
+            if (!result.finished()) {
+                return;
+            }
 
-            if (depositedStacks > 0) {
-                sendChatMessage(client, "§a[Bot] تم بنجاح تفريغ ستاك السماد (Bone Meal) في صندوق السماد المخصص! (" + depositedStacks + " حزمة)");
+            if (result.actualMovedItems() > 0) {
+                sendChatMessage(client, "§a[Bot] تم بنجاح تفريغ السماد (Bone Meal) في صندوق السماد المخصص! (" + result.actualMovedItems() + " حبة)");
             } else {
-                sendChatMessage(client, "§e[Bot] تم فحص صندوق السماد؛ الصندوق ممتلئ أو لا يوجد سماد للتفريغ.");
+                fertilizerRetryCooldownTicks = 600; // صندوق السماد ممتلئ: عدم تكرار المحاولة لمدة 30 ثانية
+                sendChatMessage(client, "§e[Bot] صندوق السماد ممتلئ أو لا يقبل المزيد حالياً؛ تأجيل محاولة تفريغ السماد 30 ثانية.");
             }
 
             fertilizerTimeoutTicks = 0;
-            cooldownTicks = 20;
+            cooldownTicks = 15;
 
             // إذا كان لا يزال هناك فائض محاصيل بحاجة للتحويل لسماد نعود للكومبوستر
             if (hasOverflowFullCrops() && hasAnyCompostableSurplus(player)) {
@@ -3263,11 +3466,14 @@ public class FarmBotController {
                 currentStage = FarmStage.HARVEST;
             }
             return;
+        } else {
+            chestSession.reset();
         }
 
         fertilizerTimeoutTicks++;
         boolean blockOk = navigateAndOpenContainer(client, player, level, gameMode, chestPos);
         if (!blockOk || fertilizerTimeoutTicks > 400) {
+            fertilizerRetryCooldownTicks = 600;
             sendChatMessage(client, !blockOk
                 ? "§c[Bot] صندوق السماد المحدد غير موجود في مكانه! العودة للزراعة..."
                 : "§c[Bot] تعذر فتح صندوق السماد بعد 20 ثانية! العودة للزراعة...");
@@ -3456,7 +3662,9 @@ public class FarmBotController {
                 FightBotController.getInstance().stopDefending(client);
                 FightBotController.getInstance().releaseRetreatMovement(client);
                 FightBotController.getInstance().releaseEmergencyRun(client);
-                FightBotController.getInstance().ensureHoeInOffhand(client, player, gameMode);
+                if (currentStage != FarmStage.STORE_FARM_GEAR) {
+                    FightBotController.getInstance().ensureHoeInOffhand(client, player, gameMode);
+                }
                 releaseControls(client);
                 isDriving = false;
                 List<FarmArea> areas = FarmAreaManager.getInstance().getActiveAreas();
@@ -3594,7 +3802,9 @@ public class FarmBotController {
             FightBotController.getInstance().stopDefending(client);
             FightBotController.getInstance().releaseRetreatMovement(client);
             FightBotController.getInstance().releaseEmergencyRun(client);
-            FightBotController.getInstance().ensureHoeInOffhand(client, player, gameMode);
+            if (currentStage != FarmStage.STORE_FARM_GEAR) {
+                FightBotController.getInstance().ensureHoeInOffhand(client, player, gameMode);
+            }
             releaseControls(client);
             isDriving = false;
             if (!areas.isEmpty() && currentAreaIndex < areas.size()) {

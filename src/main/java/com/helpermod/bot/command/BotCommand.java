@@ -3,6 +3,7 @@ package com.helpermod.bot.command;
 import com.helpermod.bot.BotFollowController;
 import com.helpermod.bot.BotGlobalManager;
 import com.helpermod.bot.FarmBotController;
+import com.helpermod.bot.FarmGearManager;
 import com.helpermod.bot.FightBotController;
 import com.helpermod.bot.hunt.MobHuntController;
 import com.mojang.brigadier.CommandDispatcher;
@@ -60,7 +61,11 @@ public class BotCommand {
         BotCommandHelpers.send(source, "§7- الوضع العام (Bot Mode): " + (enabled ? "§aON (مفعّل)" : "§cOFF (معطل بالكامل في المطلق)"));
         BotCommandHelpers.send(source, "§7- وضع الدفاع (Defend): §e" + defMode.getDisplayName());
         BotCommandHelpers.send(source, "§7- وضع الاتباع (Follow): " + (isFollowing ? "§aمفعّل (يتبع: " + BotFollowController.getInstance().getTargetPlayerName() + ")" : "§7غير مفعّل"));
-        BotCommandHelpers.send(source, "§7- وضع المزرعة (Farm): " + (isFarming ? "§aيعمل حالياً" : "§7متوقف"));
+        BotCommandHelpers.send(source, "§7- وضع المزرعة (Farm): " + (isFarming ? "§aيعمل حالياً (" + FarmBotController.getInstance().getCurrentStage().getArabicName() + ")" : "§7متوقف"));
+        FarmGearManager.PendingActivity pending = FarmBotController.getInstance().getPendingLeaveActivity();
+        if (pending != null) {
+            BotCommandHelpers.send(source, "§7- انتقال قيد التنفيذ بعد إيداع معدات الزراعة: §e" + pending.getArabicSummary());
+        }
         BotCommandHelpers.send(source, "§7- وضع صيد وتجميع الموبات (Hunt): " + (isHunting ? "§aيعمل حالياً (" + MobHuntController.getInstance().getActiveMode().getArabicName() + ")" : "§7متوقف"));
         if (BotGlobalManager.getInstance().isUserControlPaused()) {
             BotCommandHelpers.send(source, "§7- التوقف المؤقت لتحكم المستخدم: §eنشط (يتبقى " + BotGlobalManager.getInstance().getUserControlPauseRemainingSeconds() + " ث)");

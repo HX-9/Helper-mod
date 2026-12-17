@@ -1,10 +1,12 @@
 package com.helpermod.bot.hunt;
 
+import com.helpermod.bot.BotContainerHelper;
 import com.helpermod.bot.BotEquipmentHelper;
 import com.helpermod.bot.BotFollowController;
 import com.helpermod.bot.BotGlobalManager;
 import com.helpermod.bot.FarmAreaManager;
 import com.helpermod.bot.FarmBotController;
+import com.helpermod.bot.FarmGearManager;
 import com.helpermod.bot.FightBotController;
 import com.helpermod.bot.combat.BotCombatManager;
 import com.helpermod.bot.combat.RangedCombatHelper;
@@ -35,7 +37,6 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.BedBlock;
@@ -115,10 +116,14 @@ public class MobHuntController {
     private int waitCooldownTicks = 0;
 
     private final Set<BlockPos> visitedDepositChests = new HashSet<>();
+    private final BotContainerHelper.ChestTransferSession lootChestSession = new BotContainerHelper.ChestTransferSession();
     private BlockPos targetDepositChestPos = null;
     private int depositTimeoutTicks = 0;
-    private int depositCloseDelay = 0;
-    private int lastDepositedCount = 0;
+    private int lootOpenCooldownTicks = 0;
+    private int lootChestAimTicks = 0;
+    private int lootDepositKeptAmmoSlot = -1;
+    private int totalLootMovedInCycle = 0;
+    private int lootDepositRetryCooldownTicks = 0;
     private boolean fullChestWarned = false;
 
     private boolean isEating = false;
@@ -192,6 +197,38 @@ public class MobHuntController {
         }
 
         if (FarmBotController.getInstance().isFarming()) {
+            if (FarmBotController.getInstance().requestLeaveForActivity(client, FarmGearManager.PendingActivity.hunt(resolvedMode))) {
+                return;
+            }
+        }
+        startImmediate(client, resolvedMode);
+    }
+
+    public void startImmediate(Minecraft client, HuntConfigManager.HuntMode requestedMode) {
+        if (client == null || client.player == null || client.level == null) {
+            return;
+        }
+        HuntConfigManager config = HuntConfigManager.getInstance();
+        config.updateContext(client);
+
+        if (config.getTargetMobIds().isEmpty()) {
+            sendChatMessage(client, "§c[Bot - Hunt] قائمة الموبات المستهدفة فارغة! أضف أهدافاً أولاً مثل: §e/bot hunt target add animals");
+            return;
+        }
+
+        List<HuntZone> activeZones = config.getActiveZones();
+        HuntConfigManager.HuntMode resolvedMode = requestedMode;
+        if (resolvedMode == null) {
+            resolvedMode = !activeZones.isEmpty()
+                ? HuntConfigManager.HuntMode.ZONE
+                : HuntConfigManager.HuntMode.PATROL;
+        }
+        if (resolvedMode == HuntConfigManager.HuntMode.ZONE && activeZones.isEmpty()) {
+            sendChatMessage(client, "§c[Bot - Hunt] لا توجد مناطق صيد مفعلة في هذا البُعد! أنشئ منطقة عبر /bot hunt area أو شغّل وضع الدورية: §b/bot hunt start patrol");
+            return;
+        }
+
+        if (FarmBotController.getInstance().isFarming()) {
             FarmBotController.getInstance().stop(client);
         }
         if (BotFollowController.getInstance().isFollowing()) {
@@ -232,6 +269,9 @@ public class MobHuntController {
         currentPatrolWaypoint = null;
         patrolWaypointTicks = 0;
         waitCooldownTicks = 0;
+        lootChestSession.reset();
+        lootOpenCooldownTicks = 0;
+        lootChestAimTicks = 0;
         clearCreeperFleeState();
     }
 
@@ -285,10 +325,14 @@ public class MobHuntController {
         patrolWaypointTicks = 0;
         waitCooldownTicks = 0;
         visitedDepositChests.clear();
+        lootChestSession.reset();
         targetDepositChestPos = null;
         depositTimeoutTicks = 0;
-        depositCloseDelay = 0;
-        lastDepositedCount = 0;
+        lootOpenCooldownTicks = 0;
+        lootChestAimTicks = 0;
+        lootDepositKeptAmmoSlot = -1;
+        totalLootMovedInCycle = 0;
+        lootDepositRetryCooldownTicks = 0;
         fullChestWarned = false;
         isEating = false;
         eatingTicks = 0;
@@ -339,7 +383,7 @@ public class MobHuntController {
         huntNavigator.tickCooldowns();
 
         // 0. حراسة التنفس تحت الماء قبل أي حركة أو نوم
-        if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.35) {
+        if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.60) {
             player.stopSleepInBed(true, true);
         }
         if (!player.isSleeping() && huntNavigator.handleUrgentWaterBreathing(client, player, level, gameMode)) {
@@ -428,7 +472,7 @@ public class MobHuntController {
         }
 
         // فحص امتلاء الحقيبة للتوجه للصندوق
-        if (isInventoryFull(player) && currentStage != HuntStage.COLLECT_DROPS && selfDefenseAttackers.isEmpty()) {
+        if (lootDepositRetryCooldownTicks <= 0 && isInventoryFull(player) && currentStage != HuntStage.COLLECT_DROPS && selfDefenseAttackers.isEmpty()) {
             if (tryStartDepositCycle(client, player, level, config)) {
                 return;
             }
@@ -466,6 +510,8 @@ public class MobHuntController {
         if (arrowDefenseCooldown > 0) arrowDefenseCooldown--;
         if (shieldSwapCooldown > 0) shieldSwapCooldown--;
         if (creeperJumpCooldown > 0) creeperJumpCooldown--;
+        if (lootOpenCooldownTicks > 0) lootOpenCooldownTicks--;
+        if (lootDepositRetryCooldownTicks > 0) lootDepositRetryCooldownTicks--;
         ignoredDropResetTicks++;
         if (ignoredDropResetTicks >= 600) {
             ignoredDropResetTicks = 0;
@@ -559,6 +605,11 @@ public class MobHuntController {
 
     private void startCreeperEscape(ClientLevel level, LocalPlayer player, Creeper creeper) {
         if (level == null || player == null || creeper == null) return;
+        if (BotContainerHelper.hasOpenContainer(player)) {
+            BotGlobalManager.getInstance().notifyBotContainerInteraction();
+            player.closeContainer();
+            lootChestSession.reset();
+        }
         fleeingCreeperUUID = creeper.getUUID();
         creeperFleeStartPos = player.position();
         creeperFleeDir = BotFollowController.calculateCreeperEscapeDirection(level, player, creeper.position());
@@ -602,13 +653,15 @@ public class MobHuntController {
         player.yBodyRot = runYaw;
         player.setXRot(0.0f);
 
+        boolean inWater = BotNavigator.isEntityInWater(level, player);
         boolean pathSafeAhead = !BotNavigator.isHazardOrDropAhead(level, player, creeperFleeDir.x, creeperFleeDir.z);
+        client.options.keyShift.setDown(false);
         client.options.keyUp.setDown(pathSafeAhead);
         client.options.keyDown.setDown(false);
         client.options.keyLeft.setDown(false);
         client.options.keyRight.setDown(false);
-        client.options.keySprint.setDown(pathSafeAhead);
-        player.setSprinting(pathSafeAhead);
+        client.options.keySprint.setDown(pathSafeAhead && !inWater);
+        player.setSprinting(pathSafeAhead && !inWater);
 
         if (pathSafeAhead && player.onGround() && creeperJumpCooldown <= 0
                 && BotNavigator.isSafeToJumpAhead(level, player, creeperFleeDir.x, creeperFleeDir.z)) {
@@ -1202,7 +1255,7 @@ public class MobHuntController {
         }
 
         if (!canInventoryAcceptItem(player, lockedDrop.getItem())) {
-            if (isInventoryFull(player) && tryStartDepositCycle(client, player, level, config)) {
+            if (lootDepositRetryCooldownTicks <= 0 && isInventoryFull(player) && tryStartDepositCycle(client, player, level, config)) {
                 lockedDrop = null;
                 dropStuckTicks = 0;
                 pendingDropWaitTicks = 0;
@@ -1253,6 +1306,7 @@ public class MobHuntController {
                 && BotNavigator.isDirectGroundStepSafe(level, player.position(), lockedDrop.position(), 2.8)) {
             huntNavigator.clearPathOnly();
             BotEquipmentHelper.smoothLookAt(player, lockedDrop.getX(), lockedDrop.getY(), lockedDrop.getZ(), HUNT_ROTATION_SPEED);
+            client.options.keyShift.setDown(false);
             client.options.keyUp.setDown(true);
             client.options.keyDown.setDown(false);
             client.options.keyLeft.setDown(false);
@@ -1276,20 +1330,7 @@ public class MobHuntController {
     }
 
     private boolean canInventoryAcceptItem(LocalPlayer player, ItemStack dropStack) {
-        if (player == null || dropStack == null || dropStack.isEmpty()) return false;
-        Inventory inv = player.getInventory();
-        for (int i = 0; i < 36; i++) {
-            ItemStack existing = inv.getItem(i);
-            if (existing.isEmpty()) {
-                return true;
-            }
-            if (existing.is(dropStack.getItem())
-                    && existing.getCount() < existing.getMaxStackSize()
-                    && existing.getEnchantments().equals(dropStack.getEnchantments())) {
-                return true;
-            }
-        }
-        return false;
+        return BotContainerHelper.canInventoryAcceptItem(player, dropStack);
     }
 
     private ItemEntity findNearestDrop(LocalPlayer player, ClientLevel level, HuntConfigManager config) {
@@ -1497,7 +1538,19 @@ public class MobHuntController {
             LocalPlayer player,
             ClientLevel level,
             HuntConfigManager config) {
+        if (lootDepositRetryCooldownTicks > 0) {
+            return false;
+        }
+        if (!hasAnyDepositableHuntLoot(player)) {
+            lootDepositRetryCooldownTicks = 300;
+            return false;
+        }
         visitedDepositChests.clear();
+        lootChestSession.reset();
+        totalLootMovedInCycle = 0;
+        lootDepositKeptAmmoSlot = -1;
+        lootOpenCooldownTicks = 0;
+        lootChestAimTicks = 0;
         BlockPos chest = findNextLootChest(level, config);
         if (chest == null) {
             if (!fullChestWarned) {
@@ -1509,7 +1562,6 @@ public class MobHuntController {
         fullChestWarned = false;
         targetDepositChestPos = chest;
         depositTimeoutTicks = 0;
-        depositCloseDelay = 0;
         currentStage = HuntStage.DEPOSIT_LOOT;
         huntNavigator.reset(client);
         sendChatMessage(client, "§e[Bot - Hunt] الحقيبة ممتلئة! يتوجه البوت لتفريغ الغنائم في الصندوق...");
@@ -1523,28 +1575,41 @@ public class MobHuntController {
             MultiPlayerGameMode gameMode,
             HuntConfigManager config) {
         if (targetDepositChestPos == null) {
+            lootChestSession.reset();
             currentStage = HuntStage.SEARCH_AND_HUNT;
             return;
         }
 
-        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+        if (BotContainerHelper.hasOpenContainer(player)) {
             BotEquipmentHelper.releaseMovementKeys(client);
-            if (depositCloseDelay == 0) {
-                lastDepositedCount = depositHuntLootIntoOpenChest(player, gameMode);
-                depositCloseDelay = 4;
-                return;
+            lootOpenCooldownTicks = 0;
+            lootChestAimTicks = 0;
+
+            if (!lootChestSession.isActive()) {
+                lootDepositKeptAmmoSlot = findKeptAmmoSlotInMenu(player, player.containerMenu);
             }
-            if (depositCloseDelay > 1) {
-                depositCloseDelay--;
+            int keptAmmo = lootDepositKeptAmmoSlot;
+
+            BotContainerHelper.StepResult result = lootChestSession.stepDeposit(
+                client,
+                player,
+                gameMode,
+                stack -> !BotEquipmentHelper.hasKeepableGearOrTool(player, stack)
+                    && !BotFoodManager.getInstance().isAllowed(stack),
+                (slotId, stack) -> !BotEquipmentHelper.hasKeepableGearOrTool(player, stack)
+                    && !BotFoodManager.getInstance().isAllowed(stack)
+                    && slotId != keptAmmo
+            );
+            if (!result.finished()) {
                 return;
             }
 
-            depositCloseDelay = 0;
-            player.closeContainer();
+            lootDepositKeptAmmoSlot = -1;
+            totalLootMovedInCycle += result.actualMovedItems();
             markChestVisited(level, visitedDepositChests, targetDepositChestPos);
 
-            if (lastDepositedCount > 0) {
-                sendChatMessage(client, "§a[Bot - Hunt] تم تفريغ §e" + lastDepositedCount + " §aحزمة غنائم في الصندوق بنجاح!");
+            if (result.actualMovedItems() > 0) {
+                sendChatMessage(client, "§a[Bot - Hunt] تم تفريغ §e" + result.actualMovedItems() + " §aحبة غنائم في الصندوق بنجاح!");
             }
 
             if (isInventoryFull(player)) {
@@ -1553,7 +1618,16 @@ public class MobHuntController {
                     sendChatMessage(client, "§6[Bot - Hunt] الصندوق ممتلئ وما زالت الحقيبة ممتلئة؛ يتوجه للصندوق التالي...");
                     targetDepositChestPos = nextChest;
                     depositTimeoutTicks = 0;
+                    lootOpenCooldownTicks = 12;
                     huntNavigator.reset(client);
+                    return;
+                }
+                if (totalLootMovedInCycle == 0 && !hasAnyDepositableHuntLoot(player)) {
+                    lootDepositRetryCooldownTicks = 300;
+                    targetDepositChestPos = null;
+                    visitedDepositChests.clear();
+                    currentStage = HuntStage.SEARCH_AND_HUNT;
+                    sendChatMessage(client, "§e[Bot - Hunt] الحقيبة ممتلئة بمعدات محمية لا يمكن إيداعها؛ تأجيل التفريغ 15 ثانية.");
                     return;
                 }
                 sendChatMessage(client, "§c[Bot - Hunt] جميع صناديق الغنائم ممتلئة! إيقاف الصيد لحين تفريغ الصناديق.");
@@ -1568,7 +1642,14 @@ public class MobHuntController {
             waitCooldownTicks = 15;
             return;
         } else {
-            depositCloseDelay = 0;
+            lootChestSession.reset();
+            lootDepositKeptAmmoSlot = -1;
+        }
+
+        if (lootOpenCooldownTicks > 0) {
+            BotEquipmentHelper.releaseMovementKeys(client);
+            BotNavigator.maintainWaterBuoyancy(client, player, level, null);
+            return;
         }
 
         depositTimeoutTicks++;
@@ -1585,6 +1666,7 @@ public class MobHuntController {
                 sendChatMessage(client, "§e[Bot - Hunt] تعذر فتح الصندوق الحالي؛ الانتقال لصندوق الغنائم التالي...");
                 targetDepositChestPos = nextChest;
                 depositTimeoutTicks = 0;
+                lootOpenCooldownTicks = 10;
                 huntNavigator.reset(client);
                 return;
             }
@@ -1594,6 +1676,7 @@ public class MobHuntController {
         }
 
         if (distSq > 2.8 * 2.8) {
+            lootChestAimTicks = 0;
             huntNavigator.navigateTo(
                 client, player, level, gameMode, new Vec3(cx, cy, cz),
                 false, 2.4, false, HUNT_ROTATION_SPEED, true, 2500,
@@ -1602,48 +1685,65 @@ public class MobHuntController {
         } else {
             huntNavigator.clearPathOnly();
             BotEquipmentHelper.releaseMovementKeys(client);
+            BotContainerHelper.prepareForChestInteract(client, player);
             BotEquipmentHelper.smoothLookAt(player, cx, cy, cz, HUNT_ROTATION_SPEED);
+            lootChestAimTicks++;
+            if (lootChestAimTicks < 3) {
+                return;
+            }
+            lootChestAimTicks = 0;
             BlockHitResult hit = new BlockHitResult(new Vec3(cx, cy, cz), Direction.UP, targetDepositChestPos, false);
+            BotGlobalManager.getInstance().notifyBotContainerInteraction();
             gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
             player.swing(InteractionHand.MAIN_HAND);
-            waitCooldownTicks = 15;
+            lootOpenCooldownTicks = 20;
         }
     }
 
-    private int depositHuntLootIntoOpenChest(LocalPlayer player, MultiPlayerGameMode gameMode) {
-        AbstractContainerMenu menu = player.containerMenu;
-        if (menu == null) return 0;
-
-        boolean hasRanged = BotEquipmentHelper.hasMatchingItem(player, BotEquipmentHelper::isRangedWeapon, true);
-        int keptAmmoSlot = -1;
-        if (hasRanged) {
-            int maxAmmoCount = -1;
-            for (int slotId = 0; slotId < menu.slots.size(); slotId++) {
-                var slot = menu.getSlot(slotId);
-                if (slot.container != player.getInventory()) continue;
-                ItemStack stack = slot.getItem();
-                if (!stack.isEmpty() && BotEquipmentHelper.isAmmoItem(stack) && stack.getCount() > maxAmmoCount) {
-                    maxAmmoCount = stack.getCount();
-                    keptAmmoSlot = slotId;
-                }
-            }
+    private int findKeptAmmoSlotInMenu(LocalPlayer player, AbstractContainerMenu menu) {
+        if (player == null || menu == null) return -1;
+        if (!BotEquipmentHelper.hasMatchingItem(player, BotEquipmentHelper::isRangedWeapon, true)) {
+            return -1;
         }
-
-        int deposited = 0;
+        int keptAmmoSlot = -1;
+        int maxAmmoCount = -1;
         for (int slotId = 0; slotId < menu.slots.size(); slotId++) {
             var slot = menu.getSlot(slotId);
             if (slot.container != player.getInventory()) continue;
             ItemStack stack = slot.getItem();
-            if (stack.isEmpty()) continue;
+            if (!stack.isEmpty() && BotEquipmentHelper.isAmmoItem(stack) && stack.getCount() > maxAmmoCount) {
+                maxAmmoCount = stack.getCount();
+                keptAmmoSlot = slotId;
+            }
+        }
+        return keptAmmoSlot;
+    }
 
+    private boolean hasAnyDepositableHuntLoot(LocalPlayer player) {
+        if (player == null) return false;
+        boolean hasRanged = BotEquipmentHelper.hasMatchingItem(player, BotEquipmentHelper::isRangedWeapon, true);
+        int keptAmmoInvIndex = -1;
+        if (hasRanged) {
+            int maxAmmo = -1;
+            Inventory inv = player.getInventory();
+            for (int i = 0; i < 36; i++) {
+                ItemStack s = inv.getItem(i);
+                if (!s.isEmpty() && BotEquipmentHelper.isAmmoItem(s) && s.getCount() > maxAmmo) {
+                    maxAmmo = s.getCount();
+                    keptAmmoInvIndex = i;
+                }
+            }
+        }
+        Inventory inv = player.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (stack.isEmpty()) continue;
             if (BotEquipmentHelper.hasKeepableGearOrTool(player, stack)) continue;
             if (BotFoodManager.getInstance().isAllowed(stack)) continue;
-            if (slotId == keptAmmoSlot) continue;
-
-            gameMode.handleContainerInput(menu.containerId, slotId, 0, ContainerInput.QUICK_MOVE, player);
-            deposited++;
+            if (i == keptAmmoInvIndex) continue;
+            return true;
         }
-        return deposited;
+        return false;
     }
 
     private static void markChestVisited(ClientLevel level, Set<BlockPos> visited, BlockPos pos) {

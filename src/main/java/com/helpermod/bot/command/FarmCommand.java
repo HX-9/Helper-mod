@@ -4,6 +4,7 @@ import com.helpermod.bot.FarmArea;
 import com.helpermod.bot.FarmAreaManager;
 import com.helpermod.bot.FarmBotController;
 import com.helpermod.bot.FarmCrop;
+import com.helpermod.bot.FarmGearManager;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -31,9 +32,11 @@ public final class FarmCommand {
             // /bot farm start
             .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("start")
                 .executes(FarmCommand::executeStart))
-            // /bot farm stop
+            // /bot farm stop [now]
             .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("stop")
-                .executes(FarmCommand::executeStop))
+                .executes(FarmCommand::executeStop)
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("now")
+                    .executes(FarmCommand::executeStopImmediate)))
             // /bot farm status
             .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("status")
                 .executes(FarmCommand::executeStatus))
@@ -200,8 +203,8 @@ public final class FarmCommand {
     private static int sendFarmHelp(CommandContext<FabricClientCommandSource> context) {
         FabricClientCommandSource source = context.getSource();
         BotCommandHelpers.send(source, "§6=== [أوامر بوت الزراعة - /bot farm] ===");
-        BotCommandHelpers.send(source, "§e/bot farm start §7- بدء العمل الزراعي التلقائي");
-        BotCommandHelpers.send(source, "§e/bot farm stop §7- إيقاف بوت الزراعة");
+        BotCommandHelpers.send(source, "§e/bot farm start §7- بدء العمل الزراعي التلقائي (ويجلب معدات الزراعة تلقائياً عند العودة)");
+        BotCommandHelpers.send(source, "§e/bot farm stop [now] §7- إيداع الحبوب والمعدات ثم إيقاف الزراعة (أو now للإيقاف الفوري)");
         BotCommandHelpers.send(source, "§e/bot farm status §7- عرض حالة المزرعة والسرير والسماد");
         BotCommandHelpers.send(source, "§e/bot farm sleep [on|off] §7- تبديل أو ضبط النوم الليلي التلقائي");
         BotCommandHelpers.send(source, "§e/bot farm bed [set|clear] §7- عرض/تحديد/إلغاء سرير النوم");
@@ -242,7 +245,18 @@ public final class FarmCommand {
     }
 
     private static int executeStop(CommandContext<FabricClientCommandSource> context) {
-        FarmBotController.getInstance().stop(Minecraft.getInstance());
+        Minecraft client = Minecraft.getInstance();
+        FarmBotController controller = FarmBotController.getInstance();
+        if (!controller.isRunning()) {
+            controller.stop(client);
+            return 1;
+        }
+        controller.requestLeaveForActivity(client, FarmGearManager.PendingActivity.STOP_ONLY);
+        return 1;
+    }
+
+    private static int executeStopImmediate(CommandContext<FabricClientCommandSource> context) {
+        FarmBotController.getInstance().stopImmediate(Minecraft.getInstance());
         return 1;
     }
 
@@ -274,6 +288,10 @@ public final class FarmCommand {
                 BotCommandHelpers.send(source, "§7المزرعة قيد العمل: §e" + currentAreaName + " §8(رقم " + (controller.getCurrentAreaIndex() + 1) + " من " + controller.getTotalActiveAreas() + ")");
             }
             BotCommandHelpers.send(source, "§7المرحلة الحالية: §b" + controller.getCurrentStage().getArabicName());
+            FarmGearManager.PendingActivity pending = controller.getPendingLeaveActivity();
+            if (pending != null) {
+                BotCommandHelpers.send(source, "§7الانتقال المؤجّل بعد التخزين: §e" + pending.getArabicSummary());
+            }
             BotCommandHelpers.send(source, "§8ترتيب العمل: [1. الحصاد -> 2. تجميع المحصول -> 3. إصلاح الأرض -> 4. زراعة الأرض]");
             if (controller.getNightTicks() > 0) {
                 int sec = controller.getNightTicks() / 20;

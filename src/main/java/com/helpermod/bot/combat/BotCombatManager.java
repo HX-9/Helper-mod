@@ -628,13 +628,15 @@ public class BotCombatManager {
             player.yBodyRot = runYaw;
             player.setXRot(0.0f);
 
+            boolean inWater = BotNavigator.isEntityInWater(level, player);
             boolean pathSafeAhead = !BotNavigator.isHazardOrDropAhead(level, player, creeperFleeDir.x, creeperFleeDir.z);
+            client.options.keyShift.setDown(false);
             client.options.keyUp.setDown(pathSafeAhead);
             client.options.keyDown.setDown(false);
             client.options.keyLeft.setDown(false);
             client.options.keyRight.setDown(false);
-            client.options.keySprint.setDown(pathSafeAhead);
-            player.setSprinting(pathSafeAhead);
+            client.options.keySprint.setDown(pathSafeAhead && !inWater);
+            player.setSprinting(pathSafeAhead && !inWater);
 
             if (pathSafeAhead
                 && player.onGround()

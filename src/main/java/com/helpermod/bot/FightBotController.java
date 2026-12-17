@@ -323,9 +323,10 @@ public class FightBotController {
         isJumpingForCrit = false;
         critAirTicks = 0;
 
-        // إذا كان البوت يمارس الزراعة، إعادة الفأس الزراعي فوراً إلى اليد اليسرى (إلا إذا كان التوتم مفعلاً لخطر حرج)
+        // إذا كان البوت يمارس الزراعة (وليس في مرحلة تخزين معداتها)، إعادة الفأس الزراعي إلى اليد اليسرى
         if (client != null && client.player != null && client.gameMode != null
                 && FarmBotController.getInstance().isFarming()
+                && !FarmBotController.getInstance().isStoringFarmGear()
                 && !BotEquipmentHelper.isCriticalHealthForTotem(client.player)) {
             ensureHoeInOffhand(client, client.player, client.gameMode);
         }
@@ -385,11 +386,6 @@ public class FightBotController {
             return false;
         }
 
-        // إغلاق أي صندوق أو واجهة مفتوحة قبل الدخول في الاشتباك
-        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
-            player.closeContainer();
-        }
-
         tickCombatTimers();
         boolean inWater = BotNavigator.isEntityInWater(level, player);
         if (!player.onGround() && !inWater) {
@@ -400,6 +396,10 @@ public class FightBotController {
         checkShieldDisabledAndSwap(client, player, gameMode);
 
         if (fightNavigator.handleUrgentWaterBreathing(client, player, level, gameMode)) {
+            if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+                BotGlobalManager.getInstance().notifyBotContainerInteraction();
+                player.closeContainer();
+            }
             rangedHelper.reset(client, player, gameMode);
             isJumpingForCrit = false;
             critAirTicks = 0;
@@ -413,10 +413,18 @@ public class FightBotController {
             if (inFarmCombat) {
                 inFarmCombat = false;
                 stopDefending(client);
-            } else if (!totemCrisis && player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) {
+            } else if (!totemCrisis
+                    && !FarmBotController.getInstance().isStoringFarmGear()
+                    && player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) {
                 ensureHoeInOffhand(client, player, gameMode);
             }
             return false;
+        }
+
+        // إغلاق الصندوق فقط عند وجود تهديد قتالي فعلي يستوجب الاشتباك
+        if (player.containerMenu != null && player.containerMenu != player.inventoryMenu) {
+            BotGlobalManager.getInstance().notifyBotContainerInteraction();
+            player.closeContainer();
         }
 
         inFarmCombat = true;
@@ -853,13 +861,15 @@ public class FightBotController {
                 player.yBodyRot = runYaw;
                 player.setXRot(0.0f);
 
+                boolean inWater = BotNavigator.isEntityInWater(level, player);
                 boolean stillHazard = BotNavigator.isHazardOrDropAhead(level, player, creeperCombatEscapeDir.x, creeperCombatEscapeDir.z);
+                client.options.keyShift.setDown(false);
                 client.options.keyUp.setDown(!stillHazard);
                 client.options.keyDown.setDown(false);
                 client.options.keyLeft.setDown(false);
                 client.options.keyRight.setDown(false);
-                client.options.keySprint.setDown(!stillHazard);
-                player.setSprinting(!stillHazard);
+                client.options.keySprint.setDown(!stillHazard && !inWater);
+                player.setSprinting(!stillHazard && !inWater);
 
                 boolean soilProtected = protectFarmSoil
                     && (BotNavigator.isStandingOnFarmSoil(player, level) || BotNavigator.isStandingOnChest(player, level));
@@ -1798,13 +1808,15 @@ public class FightBotController {
 
         boolean hazardAhead = client.level != null && BotNavigator.isHazardOrDropAhead(client.level, player, dir.x, dir.z);
 
-        // الضغط على مفتاح التقدم للأمام وتفعيل الجري السريع فقط إن لم يكن هناك خطر مباشر
+        // الضغط على مفتاح التقدم للأمام وتفعيل الجري السريع فقط إن لم يكن هناك خطر مباشر ولا داخل الماء
+        boolean inWater = client.level != null && BotNavigator.isEntityInWater(client.level, player);
+        client.options.keyShift.setDown(false);
         client.options.keyUp.setDown(!hazardAhead);
         client.options.keyDown.setDown(false);
         client.options.keyLeft.setDown(false);
         client.options.keyRight.setDown(false);
-        client.options.keySprint.setDown(!hazardAhead);
-        player.setSprinting(!hazardAhead);
+        client.options.keySprint.setDown(!hazardAhead && !inWater);
+        player.setSprinting(!hazardAhead && !inWater);
 
         // القفز التلقائي عند مواجهة عقبة آمنة للقفز فقط
         if (!hazardAhead && client.level != null && player.horizontalCollision && player.onGround() && fightJumpCooldown <= 0
@@ -1822,6 +1834,7 @@ public class FightBotController {
             client.options.keyUp.setDown(false);
             client.options.keySprint.setDown(false);
             client.options.keyJump.setDown(false);
+            client.options.keyShift.setDown(false);
         }
         if (client != null && client.player != null) {
             client.player.setSprinting(false);

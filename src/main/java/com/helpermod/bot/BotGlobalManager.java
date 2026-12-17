@@ -29,6 +29,7 @@ public class BotGlobalManager {
     private boolean userControlPaused = false;
     private long userControlPauseUntilMs = 0L;
     private long ignoreEnterUntilMs = 0L;
+    private long botContainerGraceUntilMs = 0L;
     private long lastPauseNoticeMs = 0L;
 
     private boolean wasWindowActive = false;
@@ -82,6 +83,13 @@ public class BotGlobalManager {
             || MobHuntController.getInstance().isHunting()
             || BotFollowController.getInstance().isFollowing()
             || FightBotController.getInstance().isDefenseMode();
+    }
+
+    /**
+     * إبلاغ المدير بأن البوت يفتح أو يغلق حاوية حالياً لتفادي اعتبار تحرير المؤشر المؤقت تدخلاً من المستخدم.
+     */
+    public void notifyBotContainerInteraction() {
+        this.botContainerGraceUntilMs = System.currentTimeMillis() + 650L;
     }
 
     /**
@@ -172,8 +180,9 @@ public class BotGlobalManager {
         wasWindowActive = true;
         wasMouseGrabbed = grabbed;
 
+        boolean inBotContainerGrace = now < botContainerGraceUntilMs;
         boolean mouseMoved = false;
-        if (!firstActiveTick && !grabChanged && hasMouseBaseline) {
+        if (!firstActiveTick && !grabChanged && !inBotContainerGrace && hasMouseBaseline) {
             double dx = mx - lastMouseX;
             double dy = my - lastMouseY;
             mouseMoved = (dx * dx + dy * dy) >= 9.0;
@@ -223,7 +232,9 @@ public class BotGlobalManager {
                 FarmBotController.FarmStage stage = FarmBotController.getInstance().getCurrentStage();
                 if (stage == FarmBotController.FarmStage.WITHDRAW
                         || stage == FarmBotController.FarmStage.DEPOSIT
-                        || stage == FarmBotController.FarmStage.DEPOSIT_FERTILIZER) {
+                        || stage == FarmBotController.FarmStage.DEPOSIT_FERTILIZER
+                        || stage == FarmBotController.FarmStage.STORE_FARM_GEAR
+                        || stage == FarmBotController.FarmStage.FETCH_FARM_GEAR) {
                     return true;
                 }
             }
@@ -231,6 +242,10 @@ public class BotGlobalManager {
                     && MobHuntController.getInstance().getCurrentStage() == MobHuntController.HuntStage.DEPOSIT_LOOT) {
                 return true;
             }
+        }
+
+        if (System.currentTimeMillis() < botContainerGraceUntilMs && !client.isPaused()) {
+            return true;
         }
 
         return false;

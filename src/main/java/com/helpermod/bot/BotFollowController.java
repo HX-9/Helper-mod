@@ -130,9 +130,21 @@ public class BotFollowController {
     }
 
     /**
-     * بدء وضع الاتباع
+     * بدء وضع الاتباع (مع إيداع حبوب ومعدات الزراعة أولاً إذا كان البوت في وضع الزراعة حالياً).
      */
     public void startFollowing(Minecraft client, String playerName) {
+        if (FarmBotController.getInstance().isFarming()) {
+            if (FarmBotController.getInstance().requestLeaveForActivity(client, FarmGearManager.PendingActivity.follow(playerName))) {
+                return;
+            }
+        }
+        startFollowingImmediate(client, playerName);
+    }
+
+    /**
+     * بدء وضع الاتباع مباشرةً دون انتظار انتقال زراعي.
+     */
+    public void startFollowingImmediate(Minecraft client, String playerName) {
         this.targetPlayerName = playerName;
         this.targetPlayerUUID = null;
         this.following = true;
@@ -257,6 +269,18 @@ public class BotFollowController {
 
         navigator.tickCooldowns();
 
+        // حراسة التنفس والطفو في الماء قبل أي تحقق حتى لو ابتعد القائد أو اختفى مؤقتاً
+        if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.60) {
+            player.stopSleepInBed(true, true);
+            restorePostSleepWeapon(player, gameMode);
+            resetSleepState();
+        }
+        if (navigator.handleUrgentWaterBreathing(client, player, level, gameMode)) {
+            stopFollowEating(client, player, gameMode);
+            navigator.clearPathOnly();
+            return;
+        }
+
         Player companion = findTargetPlayer(level);
         String currentDim = FarmAreaManager.resolveDimensionId(level);
         if (companion == null) {
@@ -277,12 +301,14 @@ public class BotFollowController {
                     if (navRes != BotNavigator.NavResult.MOVING) {
                         lastKnownCompanionPos = null;
                         releaseMovement(client);
+                        BotNavigator.maintainWaterBuoyancy(client, player, level, null);
                     }
                     return;
                 }
                 lastKnownCompanionPos = null;
             }
             releaseMovement(client);
+            BotNavigator.maintainWaterBuoyancy(client, player, level, null);
             return;
         }
         this.targetPlayerUUID = companion.getUUID();
@@ -314,20 +340,6 @@ public class BotFollowController {
         double distXZ = Math.sqrt(dx * dx + dz * dz);
         double dist3D = Math.sqrt(dx * dx + dy * dy + dz * dz);
         double verticalGap = Math.abs(dy);
-
-        // ==============================================================
-        // الأولوية 0: حراسة التنفس الطارئة في الماء (الطفو أو الهروب من السقف قبل الغرق مع السماح بالغوص الحر)
-        // ==============================================================
-        if (player.isSleeping() && BotNavigator.isEyesInWater(level, player) && BotNavigator.getAirRatio(player) <= 0.35) {
-            player.stopSleepInBed(true, true);
-            restorePostSleepWeapon(player, gameMode);
-            resetSleepState();
-        }
-        if (navigator.handleUrgentWaterBreathing(client, player, level, gameMode)) {
-            stopFollowEating(client, player, gameMode);
-            navigator.clearPathOnly();
-            return;
-        }
 
         // إدارة حالة النوم المتزامن مع القائد (البقاء نائماً معه أو الاستيقاظ فور قيامه)
         boolean companionSleeping = companion.isSleeping();

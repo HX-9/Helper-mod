@@ -76,6 +76,8 @@ public class BotNavigator {
     private boolean recoveringAir = false;
     private final List<BlockPos> airEscapePath = new ArrayList<>();
     private int airEscapeRecalcCooldown = 0;
+    private int airRiseStuckTicks = 0;
+    private double lastAirRecoveryY = Double.NaN;
 
     // توجيه المراحل المتدرجة للأهداف البعيدة (> 36 بلوكة مثل 200+ بلوكة) لتجنب استهلاك عقد A* أو تخطي الشانكات
     private Vec3 longRangeWaypoint = null;
@@ -129,6 +131,8 @@ public class BotNavigator {
         recoveringAir = false;
         airEscapePath.clear();
         airEscapeRecalcCooldown = 0;
+        airRiseStuckTicks = 0;
+        lastAirRecoveryY = Double.NaN;
         clearLongRangeWaypoint();
         BotEquipmentHelper.releaseMovementKeys(client);
     }
@@ -227,11 +231,7 @@ public class BotNavigator {
         if (horizDistSq <= stopDist * stopDist && finalDy <= Math.max(1.8, stopDist + 0.5)) {
             BotEquipmentHelper.releaseMovementKeys(client);
             if (isEntityInWater(level, player)) {
-                if (destination.y < player.getY() - 0.8 && getAirRatio(player) > 0.45) {
-                    client.options.keyJump.setDown(false);
-                } else {
-                    maintainWaterBuoyancy(client, player, level, null);
-                }
+                maintainWaterBuoyancy(client, player, level, null);
             }
             currentPath.clear();
             lastGoalPos = null;
@@ -242,26 +242,35 @@ public class BotNavigator {
             return NavResult.ARRIVED;
         }
 
-        // تقسيم المسافات البعيدة (> 36 بلوكة مثل 200+ بلوكة) إلى مراحل وسطية قابلة للملاحة بسلاسة
-        boolean longRangeMode = horizDistSq > 36.0 * 36.0;
+        // تقسيم المسافات البعيدة (> 24 بلوكة) إلى مراحل وسطية، وتفعيل نقاط وسطية التفافية للمسافات المتوسطة (> 12 بلوكة) عند تعذر المسار المباشر
+        boolean longRangeMode = horizDistSq > 24.0 * 24.0;
+        boolean mediumRangeFallbackActive = !longRangeMode && horizDistSq > 12.0 * 12.0 && longRangeWaypoint != null;
+        boolean useStagedWaypoint = longRangeMode || mediumRangeFallbackActive;
         Vec3 effectiveDestination = destination;
         int effectiveMaxNodes = maxNodes;
-        if (longRangeMode) {
+        if (useStagedWaypoint) {
             effectiveMaxNodes = Math.max(maxNodes, 6000);
-            boolean needNewSubGoal = longRangeWaypoint == null
+            boolean reachedSubGoal = longRangeWaypoint == null
                 || longRangeDestAnchor == null
                 || longRangeDestAnchor.distanceToSqr(destination) > 16.0 * 16.0
                 || player.position().distanceToSqr(longRangeWaypoint) <= 6.5 * 6.5
-                || longRangeWaypointTicks > 180;
-            if (needNewSubGoal) {
-                longRangeDestAnchor = destination;
-                longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
-                longRangeWaypointTicks = 0;
-                currentPath.clear();
-                lastGoalPos = null;
+                || longRangeWaypointTicks > (longRangeMode ? 180 : 120);
+            if (reachedSubGoal) {
+                if (longRangeMode) {
+                    longRangeDestAnchor = destination;
+                    longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
+                    longRangeWaypointTicks = 0;
+                    currentPath.clear();
+                    lastGoalPos = null;
+                } else {
+                    clearLongRangeWaypoint();
+                    useStagedWaypoint = false;
+                    currentPath.clear();
+                    lastGoalPos = null;
+                }
             }
-            longRangeWaypointTicks++;
-            if (longRangeWaypoint != null) {
+            if (useStagedWaypoint && longRangeWaypoint != null) {
+                longRangeWaypointTicks++;
                 effectiveDestination = longRangeWaypoint;
             }
         } else if (longRangeWaypoint != null) {
@@ -282,7 +291,7 @@ public class BotNavigator {
 
         if (needNewPath && pathRecalcCooldown <= 0) {
             lastGoalPos = goalPos;
-            pathRecalcCooldown = longRangeMode ? 12 : 8;
+            pathRecalcCooldown = useStagedWaypoint ? 12 : 8;
             FarmPathfinder.PathResult res = FarmPathfinder.findPathDetailed(
                 level,
                 player.blockPosition(),
@@ -305,7 +314,8 @@ public class BotNavigator {
                     }
                 }
             } else {
-                if (longRangeMode) {
+                if (useStagedWaypoint || horizDistSq > 12.0 * 12.0) {
+                    longRangeDestAnchor = destination;
                     longRangeFlankIndex = (longRangeFlankIndex + 1) % 9;
                     longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
                     longRangeWaypointTicks = 0;
@@ -346,8 +356,13 @@ public class BotNavigator {
                     nextNode = currentPath.get(0);
                     nextTarget = new Vec3(nextNode.getX() + 0.5, nextNode.getY(), nextNode.getZ() + 0.5);
                 } else if (longRangeMode) {
+                    longRangeDestAnchor = destination;
                     longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
                     longRangeWaypointTicks = 0;
+                    lastGoalPos = null;
+                    return NavResult.MOVING;
+                } else if (useStagedWaypoint) {
+                    clearLongRangeWaypoint();
                     lastGoalPos = null;
                     return NavResult.MOVING;
                 } else if (isDirectGroundStepSafe(level, player.position(), effectiveDestination, Math.max(stopDist + 3.0, 5.0))) {
@@ -365,7 +380,8 @@ public class BotNavigator {
             // إذا لم يجد A* أي مسار، لا نتجه بخط مستقيم إلا إذا كان الخط المباشر قصيراً وآمناً بالكامل
             if (isDirectGroundStepSafe(level, player.position(), effectiveDestination, 6.0)) {
                 nextTarget = effectiveDestination;
-            } else if (longRangeMode) {
+            } else if (longRangeMode || horizDistSq > 12.0 * 12.0) {
+                longRangeDestAnchor = destination;
                 longRangeFlankIndex = (longRangeFlankIndex + 1) % 9;
                 longRangeWaypoint = pickLongRangeIntermediateWaypoint(level, player, destination, longRangeFlankIndex);
                 longRangeWaypointTicks = 0;
@@ -399,8 +415,8 @@ public class BotNavigator {
         double baseAngle = Math.atan2(dz, dx);
         double[] angleOffsetsDeg = {0.0, 25.0, -25.0, 50.0, -50.0, 80.0, -80.0, 110.0, -110.0};
         double[] stepRadii = {
-            Math.max(18.0, Math.min(32.0, horizDist * 0.55)),
-            16.0
+            Math.max(10.0, Math.min(28.0, horizDist * 0.55)),
+            Math.max(7.0, Math.min(16.0, horizDist * 0.35))
         };
         int refY = player.blockPosition().getY();
 
@@ -556,8 +572,14 @@ public class BotNavigator {
         double dyToTarget = ty - player.getY();
 
         if (inWater) {
+            // لا نستخدم الانحناء (Shift) أو الركض الغاطس (Sprint) داخل الماء حتى لا يعلق البوت منحنياً أو يغطس ويغرق
+            client.options.keyShift.setDown(false);
+            client.options.keySprint.setDown(false);
+            player.setSprinting(false);
+
             if (rotateLook && distSq > 0.01) {
-                double lookAimY = (dyToTarget < -0.5) ? (ty + 0.35) : (dyToTarget > 0.6 ? ty + 1.2 : player.getEyeY());
+                // إبقاء النظر أفقياً أو مرفوعاً قليلاً في الماء لتسهيل الطفو والخروج إلى الضفة
+                double lookAimY = (dyToTarget > 0.4) ? (ty + 1.1) : Math.max(player.getEyeY(), ty + 0.85);
                 BotEquipmentHelper.smoothLookAt(player, tx, lookAimY, tz, maxTurnSpeed);
             }
 
@@ -570,42 +592,29 @@ public class BotNavigator {
                     || FarmPathfinder.isHazard(level.getBlockState(aheadPos.below()))
                     || FarmPathfinder.isWaterColumnHazardous(level, aheadPos)) {
                     client.options.keyUp.setDown(false);
-                    client.options.keySprint.setDown(false);
-                    player.setSprinting(false);
+                    client.options.keyJump.setDown(eyesInWater || !player.onGround());
                     currentPath.clear();
                     lastGoalPos = null;
                     pathRecalcCooldown = 0;
                     return;
                 }
                 client.options.keyUp.setDown(true);
-                boolean canSprint = sprint && !isEating && player.getFoodData().getFoodLevel() > 6;
-                client.options.keySprint.setDown(canSprint);
-                player.setSprinting(canSprint);
             } else {
                 client.options.keyUp.setDown(false);
-                client.options.keySprint.setDown(false);
-                player.setSprinting(false);
             }
 
-            boolean airSafeForDive = getAirRatio(player) > 0.38;
-            if (airSafeForDive && dyToTarget < -0.65) {
+            // الأصل دائماً هو الطفو فوق سطح الماء؛ لا يُسمح بالهبوط إلا لهدف غارق بعمق وبأكسجين مرتفع جداً (> 75%)
+            boolean intentionalDeepDive = dyToTarget < -1.8
+                && getAirRatio(player) > 0.75
+                && hasOpenWaterSurfaceAbove(level, player.blockPosition());
+            if (intentionalDeepDive) {
                 client.options.keyJump.setDown(false);
-                client.options.keyShift.setDown(distSq < 1.6 && dyToTarget < -1.1);
             } else {
-                client.options.keyShift.setDown(false);
-                boolean hasCeilingBlock = !isCeilingClear(level, player.blockPosition());
-                boolean stepOutUp = dyToTarget > 0.45;
-                boolean shouldFloat = (eyesInWater && !hasCeilingBlock)
-                    || stepOutUp
-                    || (!player.onGround() && !hasCeilingBlock && dyToTarget >= -0.35);
-                if (shouldFloat) {
-                    client.options.keyJump.setDown(true);
-                } else {
-                    client.options.keyJump.setDown(
-                        (isObstacleDirectlyAhead(player, level, tx, tz) || hasStepDirectlyAhead(player, level, tx, tz))
-                            && !hasCeilingBlock
-                    );
-                }
+                boolean headSubmerged = eyesInWater || player.isUnderWater() || FarmPathfinder.isWater(level, player.blockPosition().above());
+                boolean stepOutUp = dyToTarget > 0.25
+                    || isObstacleDirectlyAhead(player, level, tx, tz)
+                    || hasStepDirectlyAhead(player, level, tx, tz);
+                client.options.keyJump.setDown(headSubmerged || !player.onGround() || stepOutUp);
             }
             return;
         }
@@ -1168,6 +1177,9 @@ public class BotNavigator {
 
     public static boolean isEyesInWater(ClientLevel level, LocalPlayer player) {
         if (level == null || player == null) return false;
+        if (player.isUnderWater()) {
+            return true;
+        }
         BlockPos eyePos = BlockPos.containing(player.getX(), player.getEyeY(), player.getZ());
         BlockPos slightlyBelowEye = BlockPos.containing(player.getX(), player.getEyeY() - 0.12, player.getZ());
         return FarmPathfinder.isWater(level, eyePos) || FarmPathfinder.isWater(level, slightlyBelowEye);
@@ -1202,36 +1214,58 @@ public class BotNavigator {
     }
 
     /**
-     * الحفاظ على طفو البوت فوق سطح الماء أثناء الثبات أو الانتظار أو القتال دون منعه من الغوص خلف هدف أدنى.
+     * التحقق من خلو كامل عرض جسم البوت (وليس المركز فقط) من أي حافة أو سقف يمنع الصعود المباشر للسطح.
+     */
+    private static boolean hasClearColumnAroundBodyToSurface(ClientLevel level, LocalPlayer player) {
+        if (level == null || player == null) return false;
+        double[] offsets = {-0.3, 0.3};
+        for (double ox : offsets) {
+            for (double oz : offsets) {
+                BlockPos corner = BlockPos.containing(player.getX() + ox, player.getY(), player.getZ() + oz);
+                if (!hasOpenWaterSurfaceAbove(level, corner)) {
+                    return false;
+                }
+            }
+        }
+        return hasOpenWaterSurfaceAbove(level, player.blockPosition());
+    }
+
+    /**
+     * الحفاظ على طفو البوت فوق سطح الماء أثناء الثبات أو الانتظار أو القتال ومنع الانحناء أو الغرق.
      */
     public static void maintainWaterBuoyancy(Minecraft client, LocalPlayer player, ClientLevel level, Entity focusEntity) {
         if (client == null || client.options == null || player == null || level == null) return;
+        client.options.keyShift.setDown(false);
         if (!isEntityInWater(level, player)) {
-            client.options.keyShift.setDown(false);
             return;
         }
 
         boolean eyesInWater = isEyesInWater(level, player);
         double airRatio = getAirRatio(player);
 
-        if (eyesInWater && airRatio <= 0.35) {
-            client.options.keyShift.setDown(false);
+        if (eyesInWater) {
+            client.options.keySprint.setDown(false);
+            player.setSprinting(false);
+        }
+
+        if (eyesInWater && airRatio <= 0.60) {
             client.options.keyJump.setDown(true);
             return;
         }
 
-        if (focusEntity != null && focusEntity.getY() < player.getY() - 1.2 && airRatio > 0.45) {
+        if (focusEntity != null && focusEntity.getY() < player.getY() - 2.0 && airRatio > 0.75
+                && hasOpenWaterSurfaceAbove(level, player.blockPosition())) {
             client.options.keyJump.setDown(false);
             return;
         }
 
-        client.options.keyShift.setDown(false);
-        client.options.keyJump.setDown(eyesInWater || !player.onGround());
+        boolean deepWaterHere = FarmPathfinder.isWater(level, player.blockPosition().above());
+        client.options.keyJump.setDown(eyesInWater || deepWaterHere || !player.onGround());
     }
 
     /**
-     * حارس التنفس الطارئ: يترك البوت يغوص بحرية طالما الأكسجين كافٍ (> 35%)،
-     * وعند انخفاضه يقوده فوراً لأقرب سطح مفتوح أو مخرج هوائي (تحت الجسور والكهوف المائية) حتى يستعيد أنفاسه (>= 85%).
+     * حارس التنفس الطارئ: يبادر بالصعود للسطح عند انخفاض الأكسجين إلى <= 60%،
+     * وإذا علق البوت تحت حافة أو سقف أو لم يرتفع خلال نصف ثانية يبحث فوراً عن أقرب مخرج هوائي عبر 3D BFS.
      */
     public boolean handleUrgentWaterBreathing(
             Minecraft client,
@@ -1241,6 +1275,8 @@ public class BotNavigator {
         if (client == null || client.options == null || player == null || level == null) {
             recoveringAir = false;
             airEscapePath.clear();
+            airRiseStuckTicks = 0;
+            lastAirRecoveryY = Double.NaN;
             return false;
         }
 
@@ -1251,25 +1287,31 @@ public class BotNavigator {
         if (!inWater && !eyesInWater) {
             recoveringAir = false;
             airEscapePath.clear();
+            airRiseStuckTicks = 0;
+            lastAirRecoveryY = Double.NaN;
             return false;
         }
 
-        if (eyesInWater && airRatio <= 0.35) {
+        if (eyesInWater && airRatio <= 0.60) {
             recoveringAir = true;
-        } else if (!eyesInWater && airRatio >= 0.85) {
+        } else if (!eyesInWater && airRatio >= 0.90) {
             recoveringAir = false;
             airEscapePath.clear();
-        } else if (eyesInWater && airRatio >= 0.95) {
+            airRiseStuckTicks = 0;
+            lastAirRecoveryY = Double.NaN;
+        } else if (eyesInWater && airRatio >= 0.96) {
             // في حال استعاد الهواء في عمود فقاعات صاعد أو جيب هواء
             recoveringAir = false;
             airEscapePath.clear();
+            airRiseStuckTicks = 0;
+            lastAirRecoveryY = Double.NaN;
         }
 
         if (!recoveringAir) {
             return false;
         }
 
-        // إيقاف أي عنصر مبطئ للحركة (درع أو طعام) لتسريع النجاة والتنفس
+        // إيقاف أي عنصر مبطئ للحركة (درع أو طعام) ومنع الانحناء والركض الغاطس فوراً
         client.options.keyUse.setDown(false);
         if (player.isUsingItem()) {
             if (gameMode != null) {
@@ -1278,6 +1320,8 @@ public class BotNavigator {
             player.stopUsingItem();
         }
         client.options.keyShift.setDown(false);
+        client.options.keySprint.setDown(false);
+        player.setSprinting(false);
         client.options.keyDown.setDown(false);
         client.options.keyLeft.setDown(false);
         client.options.keyRight.setDown(false);
@@ -1285,23 +1329,33 @@ public class BotNavigator {
         if (!eyesInWater) {
             // الرأس بالفعل فوق الماء ويتنفس: نحافظ على الطفو في المكان حتى يمتلئ شريط الأكسجين بأمان
             airEscapePath.clear();
+            airRiseStuckTicks = 0;
+            lastAirRecoveryY = Double.NaN;
             client.options.keyUp.setDown(false);
-            client.options.keySprint.setDown(false);
-            player.setSprinting(false);
             maintainWaterBuoyancy(client, player, level, null);
             return true;
         }
 
-        if (hasOpenWaterSurfaceAbove(level, player.blockPosition())) {
+        // رصد تعثّر الصعود العمودي (مثلاً عند انحشار طرف الرأس تحت حافة ضفة أو جسر)
+        if (Double.isNaN(lastAirRecoveryY) || player.getY() > lastAirRecoveryY + 0.15) {
+            lastAirRecoveryY = player.getY();
+            airRiseStuckTicks = 0;
+        } else {
+            airRiseStuckTicks++;
+        }
+
+        boolean clearAboveBody = hasClearColumnAroundBodyToSurface(level, player);
+        if (clearAboveBody && airRiseStuckTicks < 12) {
             airEscapePath.clear();
             client.options.keyUp.setDown(false);
-            client.options.keySprint.setDown(false);
-            player.setSprinting(false);
             client.options.keyJump.setDown(true);
+            if (player.getXRot() > -20.0f) {
+                player.setXRot(-35.0f);
+            }
             return true;
         }
 
-        // السقف مسدود فوق البوت (تحت جسر / جليد / كهف مائي): البحث عن أقرب جيب هواء أو مخرج للسطح عبر BFS
+        // السقف مسدود أو طرف الجسم محصور تحت حافة: البحث عن أقرب جيب هواء أو مخرج للسطح عبر 3D BFS
         if (airEscapePath.isEmpty() || airEscapeRecalcCooldown <= 0) {
             List<BlockPos> found = findNearestAirPocketPath(level, player.blockPosition(), 16);
             airEscapePath.clear();
@@ -1316,15 +1370,20 @@ public class BotNavigator {
             return true;
         }
 
-        // احتياط إذا كان في مكان مغلق خارج نطاق 16 بلوكة: الصعود مع محاولة التحرك للخارج
+        // احتياط إذا كان في مكان مغلق خارج نطاق 16 بلوكة: الصعود مع محاولة التحرك للخارج بدون انحناء أو سبرنت غاطس
         client.options.keyJump.setDown(true);
         client.options.keyUp.setDown(true);
-        client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
-        player.setSprinting(client.options.keySprint.isDown());
+        if (player.getXRot() > -15.0f) {
+            player.setXRot(-30.0f);
+        }
         return true;
     }
 
     private void followAirEscapeStep(Minecraft client, LocalPlayer player, ClientLevel level) {
+        client.options.keyShift.setDown(false);
+        client.options.keySprint.setDown(false);
+        player.setSprinting(false);
+
         while (airEscapePath.size() > 1) {
             BlockPos n0 = airEscapePath.get(0);
             double dx0 = player.getX() - (n0.getX() + 0.5);
@@ -1350,24 +1409,18 @@ public class BotNavigator {
         double dz = tz - player.getZ();
         double horizSq = dx * dx + dz * dz;
 
-        BotEquipmentHelper.smoothLookAt(player, tx, ty + 0.55, tz, 55.0f);
+        BotEquipmentHelper.smoothLookAt(player, tx, Math.max(player.getEyeY(), ty + 0.75), tz, 55.0f);
 
         boolean moveHoriz = horizSq > 0.04;
         client.options.keyUp.setDown(moveHoriz);
-        boolean canSprint = moveHoriz && player.getFoodData().getFoodLevel() > 6;
-        client.options.keySprint.setDown(canSprint);
-        player.setSprinting(canSprint);
 
         double dy = ty - player.getY();
-        if (dy > 0.25) {
+        if (dy > 0.15) {
             client.options.keyJump.setDown(true);
-            client.options.keyShift.setDown(false);
-        } else if (dy < -0.35) {
+        } else if (dy < -0.5) {
+            // لا نضغط Shift أبداً حتى لا يعلق منحنياً؛ يكفي تحرير القفز مؤقتاً للانخفاض تحت عائق
             client.options.keyJump.setDown(false);
-            client.options.keyShift.setDown(horizSq < 1.0);
         } else {
-            client.options.keyShift.setDown(false);
-            // تحت السقف نتحاشى التصادم بالسقف حتى يظل التقدم الأفقي سريعاً، وعند خلو السقف نرتفع للسطح
             boolean hasCeiling = !isCeilingClear(level, player.blockPosition());
             client.options.keyJump.setDown(!hasCeiling);
         }
