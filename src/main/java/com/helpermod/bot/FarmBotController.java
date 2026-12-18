@@ -731,6 +731,16 @@ public class FarmBotController {
             return;
         }
 
+        // مراقبة الليل وشروق الشمس في كل Tick (حتى أثناء cooldownTicks كي لا يتأخر النوم عن 20 ثانية)
+        boolean canSleepInDimension = FarmAreaManager.isBedDimensionSupported(level);
+        boolean isNightTime = canSleepInDimension && (level.isThundering() || (level.getSkyDarken() >= 4));
+        if (isNightTime) {
+            nightTicks++;
+        } else {
+            nightTicks = 0;
+            bedAlertSent = false;
+        }
+
         // إذا انفتح الصندوق فعلياً أثناء مرحلة تعامل مع الصناديق، نتجاوز مهلة انتظار الفتح لنبدأ المزامنة المنظمة (WAIT_SYNC) فوراً
         if (hasOpenContainer && isContainerInteractionStage(currentStage)) {
             cooldownTicks = 0;
@@ -751,39 +761,29 @@ public class FarmBotController {
             hungryAlertCooldown--;
         }
 
-        boolean canSleepInDimension = FarmAreaManager.isBedDimensionSupported(level);
-
-        // مراقبة الليل وشروق الشمس بدقة (في الأبعاد التي تدعم الأسرة فقط)
-        boolean isNightTime = canSleepInDimension && (level.isThundering() || (level.getSkyDarken() >= 4));
-        if (isNightTime) {
-            nightTicks++;
-        } else {
-            nightTicks = 0;
-            bedAlertSent = false;
-            // الاستيقاظ التلقائي فور شروق الشمس أو الخروج من بعد يدعم النوم
-            if (currentStage == FarmStage.SLEEP) {
-                if (player.isSleeping()) {
-                    player.stopSleepInBed(true, true);
-                }
-                if (canSleepInDimension) {
-                    sendChatMessage(client, "§a[Bot] صباح الخير! أشرقت الشمس واستيقظ البوت، يستأنف الآن دورة العمل في المزارع...");
-                }
-                if (farmGearManager.shouldFetchFarmGearOnStart(player) && farmGearManager.beginFetchFarmGear(client)) {
-                    currentStage = FarmStage.FETCH_FARM_GEAR;
-                } else {
-                    currentStage = FarmStage.HARVEST;
-                }
-                actionsInCurrentFarm = 0;
-                consecutiveEmptyFarms = 0;
-                unreachablePositions.clear();
-                areasOutOfSeeds.clear();
-                resetNavPath();
-                lastTargetPos = null;
-                targetStuckTicks = 0;
-                physicalStuckTicks = 0;
-                cooldownTicks = 20;
-                return;
+        // الاستيقاظ التلقائي فور شروق الشمس أو الخروج من بعد يدعم النوم
+        if (!isNightTime && currentStage == FarmStage.SLEEP) {
+            if (player.isSleeping()) {
+                player.stopSleepInBed(true, true);
             }
+            if (canSleepInDimension) {
+                sendChatMessage(client, "§a[Bot] صباح الخير! أشرقت الشمس واستيقظ البوت، يستأنف الآن دورة العمل في المزارع...");
+            }
+            if (farmGearManager.shouldFetchFarmGearOnStart(player) && farmGearManager.beginFetchFarmGear(client)) {
+                currentStage = FarmStage.FETCH_FARM_GEAR;
+            } else {
+                currentStage = FarmStage.HARVEST;
+            }
+            actionsInCurrentFarm = 0;
+            consecutiveEmptyFarms = 0;
+            unreachablePositions.clear();
+            areasOutOfSeeds.clear();
+            resetNavPath();
+            lastTargetPos = null;
+            targetStuckTicks = 0;
+            physicalStuckTicks = 0;
+            cooldownTicks = 20;
+            return;
         }
 
         // إذا كان الصباح قد حل ولا يزال اللاعب في السرير
@@ -2077,25 +2077,28 @@ public class FarmBotController {
             return;
         }
 
-        // تحديد موقع السرير (التحقق من صلاحية المحفوظ وعدم انشغاله، أو البحث عن سرير شاغر قريب)
+        // تحديد موقع السرير (عدم حذف السرير المحفوظ إلا إذا كان قريباً ومحمل الشانك وتأكد اختفاؤه)
         BlockPos bedPos = FarmAreaManager.getInstance().getBedPos();
         if (bedPos != null) {
-            BlockState savedState = level.getBlockState(bedPos);
-            if (!isBedBlock(savedState)) {
-                FarmAreaManager.getInstance().setBedPos(null);
-                bedPos = null;
-            } else if (isBedOccupied(level, bedPos)) {
-                BlockPos alternateBed = findNearbyBed(player, level, 48);
-                if (alternateBed != null) {
-                    bedPos = alternateBed;
-                } else {
-                    if (!bedAlertSent) {
-                        sendChatMessage(client, "§e[Bot] السرير المحدد مشغول حالياً ولا يوجد سرير آخر شاغر! يواصل البوت الزراعة حتى يتفرغ السرير.");
-                        bedAlertSent = true;
+            double savedDistSq = player.distanceToSqr(bedPos.getX() + 0.5, bedPos.getY() + 0.5, bedPos.getZ() + 0.5);
+            if (savedDistSq <= 16.0 * 16.0) {
+                BlockState savedState = level.getBlockState(bedPos);
+                if (!isBedBlock(savedState)) {
+                    FarmAreaManager.getInstance().setBedPos(null);
+                    bedPos = null;
+                } else if (isBedOccupied(level, bedPos)) {
+                    BlockPos alternateBed = findNearbyBed(player, level, 48);
+                    if (alternateBed != null) {
+                        bedPos = alternateBed;
+                    } else {
+                        if (!bedAlertSent) {
+                            sendChatMessage(client, "§e[Bot] السرير المحدد مشغول حالياً ولا يوجد سرير آخر شاغر! يواصل البوت الزراعة حتى يتفرغ السرير.");
+                            bedAlertSent = true;
+                        }
+                        resetNavPath();
+                        currentStage = FarmStage.HARVEST;
+                        return;
                     }
-                    resetNavPath();
-                    currentStage = FarmStage.HARVEST;
-                    return;
                 }
             }
         }

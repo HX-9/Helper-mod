@@ -250,7 +250,7 @@ public class FarmPathfinder {
     private static double computeStepCost(ClientLevel level, BlockPos candidate, double baseCost, boolean isNightTime, boolean avoidCactusAdjacent, boolean goalAbove) {
         double stepCost = baseCost;
 
-        // تفضيل الجسور واليابسة بقوة، مع تشجيع مصاعد الماء/الفقاعات عند الصعود لهدف مرتفع
+        // تفضيل الجسور واليابسة بقوة كبيرة على السباحة في الماء، مع تشجيع مصاعد الماء/الفقاعات عند الصعود لهدف مرتفع
         boolean feetWater = isWater(level, candidate);
         boolean headWater = isWater(level, candidate.above());
         boolean belowWater = isWater(level, candidate.below());
@@ -259,9 +259,9 @@ public class FarmPathfinder {
         } else if (goalAbove && isAscendingWaterShaft(level, candidate)) {
             stepCost += 2.0;
         } else if (headWater) {
-            stepCost += 24.0;
+            stepCost += 28.0;
         } else if (feetWater || belowWater) {
-            stepCost += 6.0;
+            stepCost += 14.0;
         }
         if (isWaterColumnHazardous(level, candidate)) {
             stepCost += 50.0;
@@ -285,10 +285,11 @@ public class FarmPathfinder {
             }
         }
 
-        // تفضيل منتصف الأرض والجسور وتجنب المشي على حواف الماء والمنحدرات وشجيرات التوت والصبار
+        // تفضيل منتصف الأرض والجسور بلطف (بحد أقصى +2.4 حتى تبقى الجسور الضيقة أرخص بكثير من النزول للماء +14.0)
         boolean isDryStep = !feetWater && !belowWater;
         boolean berryPenalized = false;
         boolean cactusPenalized = false;
+        double edgePenalty = 0.0;
         for (int[] offsetAdj : CARDINAL_OFFSETS) {
             BlockPos adj = candidate.offset(offsetAdj[0], 0, offsetAdj[1]);
             BlockState adjState = level.getBlockState(adj);
@@ -303,15 +304,16 @@ public class FarmPathfinder {
             }
             if (isDryStep) {
                 if (isWater(level, adj) || isWater(level, adj.below())) {
-                    stepCost += 3.0;
+                    edgePenalty += 1.2;
                 } else if (isEdgeDrop(level, adj)) {
-                    stepCost += 2.2;
+                    edgePenalty += 0.9;
                     if (isDeepEdgeDrop(level, adj)) {
-                        stepCost += 1.5;
+                        edgePenalty += 0.6;
                     }
                 }
             }
         }
+        stepCost += Math.min(2.4, edgePenalty);
 
         return stepCost;
     }

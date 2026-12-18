@@ -884,8 +884,9 @@ public class BotNavigator {
         double normX = dx / moveLen;
         double normZ = dz / moveLen;
 
-        // فحص المخاطر والسقوط بعرض جسم البوت قبل التقدم مباشرة
-        if (isHazardOrDropAhead(level, player, normX, normZ)) {
+        // فحص المخاطر والسقوط قبل التقدم مباشرة (مع السماح بعبور الجسور الضيقة الموثّقة بـ A* دون توقف كاذب)
+        boolean followingPath = !currentPath.isEmpty();
+        if (isHazardOrDropAhead(level, player, normX, normZ, followingPath)) {
             client.options.keyUp.setDown(false);
             client.options.keySprint.setDown(false);
             player.setSprinting(false);
@@ -896,7 +897,9 @@ public class BotNavigator {
         }
 
         client.options.keyUp.setDown(true);
-        boolean canSprint = sprint && !isEating && player.getFoodData().getFoodLevel() > 6;
+        // إيقاف الركض فوق الجسور الضيقة أو الحواف المائية للمشي بثبات دقيق دون انزلاق في الماء
+        boolean onNarrowOrWaterEdge = isOnNarrowBridgeOrWaterEdge(level, player.blockPosition());
+        boolean canSprint = sprint && !onNarrowOrWaterEdge && !isEating && player.getFoodData().getFoodLevel() > 6;
         client.options.keySprint.setDown(canSprint);
         player.setSprinting(canSprint);
 
@@ -1255,9 +1258,36 @@ public class BotNavigator {
     }
 
     /**
-     * فحص وجود خطر بيئي أو سقوط خطير أمام البوت بعرض جسم اللاعب (±0.35 بلوكة).
+     * التحقق من وقوف البوت فوق جسر ضيق أو بمحاذاة ماء لتخفيف السرعة (إيقاف Sprint) ومنع الانزلاق في الماء.
+     */
+    private static boolean isOnNarrowBridgeOrWaterEdge(ClientLevel level, BlockPos feet) {
+        if (level == null || feet == null) return false;
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        int openOrWaterSides = 0;
+        for (int[] d : dirs) {
+            BlockPos adj = feet.offset(d[0], 0, d[1]);
+            if (FarmPathfinder.isWater(level, adj) || FarmPathfinder.isWater(level, adj.below())) {
+                return true;
+            }
+            if (!hasSafeFloorAt(level, adj.below()) && !hasSafeFloorAt(level, adj.below(2))) {
+                openOrWaterSides++;
+            }
+        }
+        return openOrWaterSides >= 2;
+    }
+
+    /**
+     * فحص وجود خطر بيئي أو سقوط خطير أمام البوت بعرض جسم اللاعب (±0.32 بلوكة).
      */
     public static boolean isHazardOrDropAhead(ClientLevel level, LocalPlayer player, double dirX, double dirZ) {
+        return isHazardOrDropAhead(level, player, dirX, dirZ, false);
+    }
+
+    /**
+     * فحص المخاطر والسقوط أمام البوت: عند اتباع مسار A* موثّق (narrowPathCheck=true) يُفحص السقوط على المركز فقط
+     * حتى يتمكن البوت من عبور الجسور الضيقة (عرض بلوكة واحدة) دون توقف متكرر.
+     */
+    public static boolean isHazardOrDropAhead(ClientLevel level, LocalPlayer player, double dirX, double dirZ, boolean narrowPathCheck) {
         if (level == null || player == null) return false;
         double len = Math.sqrt(dirX * dirX + dirZ * dirZ);
         if (len < 0.001) return false;
@@ -1266,8 +1296,8 @@ public class BotNavigator {
         double sideX = -nz;
         double sideZ = nx;
 
-        double lookDist = 0.85;
-        double[] lateralOffsets = {-0.32, 0.0, 0.32};
+        double lookDist = narrowPathCheck ? 0.60 : 0.85;
+        double[] lateralOffsets = narrowPathCheck ? new double[]{-0.20, 0.0, 0.20} : new double[]{-0.32, 0.0, 0.32};
         for (double lat : lateralOffsets) {
             double cx = player.getX() + nx * lookDist + sideX * lat;
             double cz = player.getZ() + nz * lookDist + sideZ * lat;
@@ -1281,7 +1311,7 @@ public class BotNavigator {
                 return true;
             }
 
-            if (!hasSafeLandingDepth(level, feet, 3)) {
+            if ((!narrowPathCheck || lat == 0.0) && !hasSafeLandingDepth(level, feet, 3)) {
                 return true;
             }
         }
